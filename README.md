@@ -323,9 +323,9 @@ leaves either the old complete file or the new complete file and never a mixture
 
 The payload carries plans, generations, the canonical step DAG, durable
 completed step state, lineage, rollback state, invalidation watermarks, the
-convergence policy registry, bounded history and every digest. It never carries a
-live socket, a session, a worker registration or an attempt memory as current
-authority.
+convergence policy registry, bounded history, the permanent worker fences and every
+digest. It never carries a live socket, a session, a worker registration or an
+attempt memory as current authority.
 
 Loading is conservative:
 
@@ -526,8 +526,8 @@ networked runtime adds `<rc/net.hpp>`, `<rc/server.hpp>`, `<rc/client.hpp>` and
 Value types are copyable and own their storage. `ConvergenceGovernor` holds
 non-owning references to a `RouteFabricView`, a `PathAuthorityView` and a
 `FabricEpochView`, all of which must outlive it; it is neither copyable nor
-movable. `CoordinatorServer`, `RcClient`, `TcpConnection`, `TcpListener`,
-`LocalProcess` and `JournalBackend` are movable and not copyable. Every public
+movable. `RcClient`, `TcpConnection`, `TcpListener` and `LocalProcess` are movable
+and not copyable; `CoordinatorServer` and `JournalBackend` are neither. Every public
 governor method is thread safe; a view implementation must be callable from any
 thread and must not call back into the governor.
 
@@ -624,7 +624,9 @@ a defect, not something to hide behind a watchdog, and a flaky assertion is a
 defect, not something to re-run until it passes. Ports are always ephemeral and
 temporary paths are always derived per process, so the suite is safe to run
 concurrently. Suites: core, governance, persistence, protocol, oracle, property,
-adversarial, scale and distributed; the distributed suite starts real processes.
+adversarial, scale and distributed; the distributed suite starts real processes. The
+four contract suites hold one case for each promise of this document that was once
+broken. The full name of a test as argument runs that test alone.
 
     scripts\validate-release.cmd <source-dir> <work-dir>
 

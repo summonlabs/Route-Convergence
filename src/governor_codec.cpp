@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <set>
 #include <string>
 #include <vector>
@@ -9,6 +10,11 @@
 
 namespace rc {
 namespace {
+
+// The highest condition code that exists.  A stored record that names a higher
+// one was not written by this format.
+constexpr std::uint32_t kLastConditionCode =
+    static_cast<std::uint32_t>(ConditionCode::GRAPH_INVALID);
 
 void encode_binding(Encoder& encoder, const RouteBinding& binding) {
   encoder.fixed16(binding.route.bytes());
@@ -269,7 +275,10 @@ void encode_plan(Encoder& encoder, const ConvergencePlan& plan) {
   encoder.fixed16(plan.rollback_plan.bytes());
   encoder.boolean(plan.rollback_required);
   encoder.boolean(plan.is_rollback);
-  encoder.raw(plan.digest.bytes());
+  // The digest is computed from exactly the content written here.  A digest kept
+  // from an earlier content of the plan would make the whole store refuse to
+  // load.
+  encoder.raw(ConvergenceGovernor::plan_content_digest(plan).bytes());
   encoder.u32(static_cast<std::uint32_t>(plan.steps.size()));
   for (const TransitionStep& step : plan.steps) {
     encoder.fixed16(step.id.bytes());
@@ -500,7 +509,7 @@ void encode_plan(Encoder& encoder, const ConvergencePlan& plan) {
       defect = "impossible change reason";
       return false;
     }
-    if (!decoder.u32(last_condition)) {
+    if (!decoder.u32(last_condition) || last_condition > kLastConditionCode) {
       defect = "malformed condition code";
       return false;
     }
@@ -569,7 +578,8 @@ void encode_plan(Encoder& encoder, const ConvergencePlan& plan) {
     }
     change.reason = static_cast<ChangeReason>(reason);
     if (!decoder.u64(change_generation) || !decoder.u64(change_convergence) ||
-        !decoder.u32(condition) || !decoder.raw(step_id) || !decoder.u32(step_state) ||
+        !decoder.u32(condition) || condition > kLastConditionCode || !decoder.raw(step_id) ||
+        !decoder.u32(step_state) ||
         step_state == 0 || step_state > kStepLifecycleCount || !decoder.u64(change.observed) ||
         !decoder.u64(change.expected)) {
       defect = "malformed history entry";
@@ -639,7 +649,43 @@ void encode_plan(Encoder& encoder, const ConvergencePlan& plan) {
   for (const auto& entry : state.plans) {
     encode_plan(encoder, entry.second);
   }
+  // Permanent fences hold for the life of the store.  The section exists only
+  // when there is a fence, so a store without one keeps its earlier form and a
+  // store written before the section existed still loads.
+  if (!state.fenced_boots.empty()) {
+    encoder.u32(static_cast<std::uint32_t>(state.fenced_boots.size()));
+    for (const WorkerBootId& boot : state.fenced_boots) {
+      encoder.fixed16(boot.bytes());
+    }
+  }
   return encoder.take();
+}
+
+// Reads the optional fence section.  It must fill the rest of the payload
+// exactly, in strictly ascending order; anything else is trailing bytes.
+[[nodiscard]] bool decode_fences(Decoder& decoder, std::set<WorkerBootId>& out) {
+  if (decoder.at_end()) {
+    return true;
+  }
+  std::uint32_t count = 0;
+  if (!decoder.u32(count) || count == 0 ||
+      decoder.remaining() != static_cast<std::uint64_t>(count) * WorkerBootId::kByteCount) {
+    return false;
+  }
+  WorkerBootId previous;
+  for (std::uint32_t index = 0; index < count; ++index) {
+    std::array<std::uint8_t, WorkerBootId::kByteCount> raw{};
+    if (!decoder.fixed16(raw)) {
+      return false;
+    }
+    const WorkerBootId boot = WorkerBootId::from_bytes(raw);
+    if (!(previous < boot)) {
+      return false;
+    }
+    out.insert(boot);
+    previous = boot;
+  }
+  return decoder.at_end();
 }
 
 }  // namespace
@@ -653,6 +699,10 @@ std::vector<std::uint8_t> ConvergenceGovernor::encode_state() const {
 PlanMutationResult ConvergenceGovernor::decode_state(std::span<const std::uint8_t> payload) {
   GovernorState& state = *impl_->state;
   const std::unique_lock<std::shared_mutex> lock(state.mutex);
+  if (!state.coherent) {
+    return rejection(Outcome::INTERNAL_ERROR, ConditionCode::INTERNAL_INVARIANT,
+                     state.incoherence_reason);
+  }
   if (!state.plans.empty() || !state.policies.empty()) {
     return rejection(Outcome::STORE_ERROR, ConditionCode::STORE_STRUCTURE,
                      "governor already holds state");
@@ -666,7 +716,8 @@ PlanMutationResult ConvergenceGovernor::decode_state(std::span<const std::uint8_
   }
 
   std::uint32_t policy_count = 0;
-  if (!decoder.u32(policy_count) || policy_count > 4096) {
+  // The registry has no configured bound, so only the bytes present limit it.
+  if (!decoder.u32(policy_count)) {
     return rejection(Outcome::STORE_ERROR, ConditionCode::STORE_STRUCTURE, "policy count");
   }
   std::map<ConvergencePolicyId, ConvergencePolicy> policies;
@@ -697,20 +748,21 @@ PlanMutationResult ConvergenceGovernor::decode_state(std::span<const std::uint8_
     }
     plans[plan.id] = std::move(plan);
   }
-  if (!decoder.at_end()) {
+  std::set<WorkerBootId> fenced_boots;
+  if (!decode_fences(decoder, fenced_boots)) {
     return rejection(Outcome::STORE_ERROR, ConditionCode::STORE_TRAILING_BYTES, "trailing bytes");
   }
 
   // Conservative recovery: durable plans and completed step history survive,
   // live worker authority does not, and in-flight work is never assumed to have
-  // completed.
+  // completed.  A permanent fence is the opposite of authority: it survives.
   state.policies = std::move(policies);
   state.plans = std::move(plans);
   state.epoch = CoordinatorEpoch::from_value(epoch);
   state.convergence = ConvergenceGeneration::from_value(convergence);
   state.authority_generation = AuthorityGeneration::from_value(authority == 0 ? 1 : authority);
   state.workers.clear();
-  state.fenced_boots.clear();
+  state.fenced_boots = std::move(fenced_boots);
   state.attempts.clear();
   state.attempt_order.clear();
   state.by_boot.clear();
@@ -720,6 +772,7 @@ PlanMutationResult ConvergenceGovernor::decode_state(std::span<const std::uint8_
   state.by_key.clear();
   ++state.stats.recoveries;
 
+  const bool advanced = advance_convergence(state);
   for (auto& entry : state.plans) {
     ConvergencePlan& plan = entry.second;
     for (TransitionStep& step : plan.steps) {
@@ -736,16 +789,25 @@ PlanMutationResult ConvergenceGovernor::decode_state(std::span<const std::uint8_
       plan.lifecycle = *recovered;
     }
     refresh_ready_steps(state, plan);
+    // The watermark is part of the plan digest, so it moves before the digest is
+    // renewed.  A plan that has ended has no in-flight work to invalidate and
+    // keeps the watermark its digest describes.
+    if (advanced && !is_terminal_lifecycle(plan.lifecycle)) {
+      plan.watermark = state.convergence;
+    }
     (void)touch_plan(state, plan, ChangeReason::RECOVERY, ConditionCode::RECOVERED_CONSERVATIVE,
                      TransitionStepId{});
   }
-  if (advance_convergence(state)) {
-    for (auto& entry : state.plans) {
-      entry.second.watermark = state.convergence;
-    }
-  }
   for (const auto& entry : state.plans) {
     index_plan(state, entry.second);
+  }
+  // Several plans may share one key; the key then names the plan that no other
+  // plan of the same key succeeded, whatever the order of the identities.
+  for (const auto& entry : state.plans) {
+    const auto successor = state.plans.find(entry.second.successor);
+    if (successor == state.plans.end() || !(successor->second.key == entry.second.key)) {
+      state.by_key[entry.second.key] = entry.first;
+    }
   }
 
   PlanMutationResult result;

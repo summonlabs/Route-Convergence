@@ -4,12 +4,13 @@
 // RC_CLI_ERROR code=<CONDITION_CODE>, never as free text, so the output is safe
 // to script against.
 
-#include <process.h>
-
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "rc/client.hpp"
@@ -22,6 +23,16 @@ using namespace rc;
 using namespace rc::app;
 
 int fail(ConditionCode code, std::string detail = {}) {
+  // The client library hands over a refusal of the coordinator as the name of its
+  // condition.  That name is the code to report, not a failure of the transport.
+  if (code == ConditionCode::TRANSPORT_FAILURE) {
+    for (std::uint32_t raw = 1; raw <= static_cast<std::uint32_t>(ConditionCode::GRAPH_INVALID);
+         ++raw) {
+      if (to_string(static_cast<ConditionCode>(raw)) == detail) {
+        code = static_cast<ConditionCode>(raw);
+      }
+    }
+  }
   std::cout << "RC_CLI_ERROR code=" << to_string(code);
   if (!detail.empty()) {
     std::cout << " detail=" << detail;
@@ -29,6 +40,123 @@ int fail(ConditionCode code, std::string detail = {}) {
   std::cout << '\n';
   std::cout.flush();
   return 1;
+}
+
+// A command line that names no command, or gives a command something it does not
+// take.  Nothing was sent to the coordinator.
+int usage_error(const std::string& detail) {
+  (void)fail(ConditionCode::MALFORMED_PAYLOAD, detail);
+  return 2;
+}
+
+// The exit code of an answered mutation.  A refusal names its first condition.
+int conclude(bool accepted, Outcome outcome, const ConditionList& conditions) {
+  if (accepted) {
+    return 0;
+  }
+  if (!conditions.empty()) {
+    return fail(conditions.entries().front().code, std::string(to_string(outcome)));
+  }
+  return 1;
+}
+
+int conclude(const PlanMutationResult& result, std::string_view prefix) {
+  print_result(result, prefix);
+  return conclude(result.accepted(), result.outcome, result.conditions);
+}
+
+using Names = std::vector<std::string_view>;
+
+// One command and every option it takes.
+struct Command {
+  std::string_view name;
+  Names texts;
+  Names numbers;
+  Names switches;
+};
+
+[[nodiscard]] Names operator+(Names left, const Names& right) {
+  left.insert(left.end(), right.begin(), right.end());
+  return left;
+}
+
+[[nodiscard]] const std::vector<Command>& commands() {
+  // Options of every command that talks to the coordinator.
+  static const Names kSession = {"publisher", "boot"};
+  static const Names kSessionNumbers = {"port", "attempt"};
+  static const Names kBindingSeeds = {"ecmp-seed", "weight-seed", "multipath-seed"};
+  static const Names kPolicyNumbers = {"parallel", "retries"};
+  static const Names kPolicySwitches = {"allow-bbm", "require-rollback", "verify"};
+  static const std::vector<Command> kCommands = {
+      {"version", {}, {}, {"version"}},
+      {"store inspect", {"store"}, {}, {}},
+      {"plan create",
+       kSession + Names{"policy", "ordering", "source-route", "source-path", "target-route",
+                        "target-path"},
+       kSessionNumbers + kBindingSeeds + kPolicyNumbers +
+           Names{"policy-generation", "source-generation", "source-path-generation",
+                 "source-ecmp-generation", "source-assignment-generation",
+                 "source-weight-generation", "source-multipath-generation", "target-generation",
+                 "target-path-generation", "target-ecmp-generation",
+                 "target-assignment-generation", "target-weight-generation",
+                 "target-multipath-generation"},
+       kPolicySwitches + Names{"historical-source"}},
+      {"plan show", kSession + Names{"plan"}, kSessionNumbers, {}},
+      {"plan list", kSession, kSessionNumbers, {}},
+      {"step ready", kSession, kSessionNumbers + Names{"max"}, {}},
+      {"step dispatch", kSession + Names{"plan", "step"}, kSessionNumbers, {}},
+      {"step run", kSession + Names{"plan", "step", "outcome"}, kSessionNumbers, {}},
+      {"step complete", kSession + Names{"plan", "step", "outcome", "detail"},
+       kSessionNumbers + Names{"step-generation", "watermark"}, {}},
+      {"step fail", kSession + Names{"plan", "step", "outcome", "detail"},
+       kSessionNumbers + Names{"step-generation"}, {}},
+      {"step reconcile", kSession + Names{"plan", "step", "applied", "detail"}, kSessionNumbers,
+       {}},
+      {"revalidate", kSession + Names{"plan"}, kSessionNumbers, {}},
+      {"rollback", kSession + Names{"plan"}, kSessionNumbers, {}},
+      {"retire", kSession + Names{"plan"}, kSessionNumbers, {}},
+      {"revoke", kSession + Names{"plan"}, kSessionNumbers, {}},
+      {"pause", kSession + Names{"plan"}, kSessionNumbers, {}},
+      {"policy define", kSession + Names{"policy", "ordering"},
+       kSessionNumbers + kPolicyNumbers + Names{"generation"}, kPolicySwitches},
+      {"policy list", kSession, kSessionNumbers, {}},
+      {"explain", kSession + Names{"plan", "step", "kind"}, kSessionNumbers, {}},
+      {"snapshot", kSession + Names{"plan"}, kSessionNumbers, {}},
+      {"diff", kSession + Names{"plan"}, kSessionNumbers + Names{"from"}, {}},
+      {"notice route", kSession + Names{"route", "path"},
+       kSessionNumbers + kBindingSeeds +
+           Names{"generation", "path-generation", "ecmp-generation", "assignment-generation",
+                 "weight-generation", "multipath-generation"},
+       {}},
+      {"notice path", kSession + Names{"path", "legal"}, kSessionNumbers + Names{"generation"}, {}},
+      {"notice epoch", kSession, kSessionNumbers + Names{"current", "previous"}, {}},
+      {"worker register", kSession + Names{"scope", "route"}, kSessionNumbers, {}},
+      {"worker fence", kSession, kSessionNumbers, {}},
+  };
+  return kCommands;
+}
+
+// Names the defect of a command line, or returns an empty string.  Every word and
+// every option is checked before a connection is opened, so a mistyped command
+// can neither act with defaults nor register a boot.
+[[nodiscard]] std::string command_line_defect(const CommandLine& line) {
+  std::string words;
+  for (const std::string& word : line.positional()) {
+    words += words.empty() ? word : ' ' + word;
+  }
+  const std::vector<Command>& known = commands();
+  const auto command = std::find_if(known.begin(), known.end(), [&words](const Command& entry) {
+    return entry.name == words;
+  });
+  if (command == known.end()) {
+    return "unknown command: " + words;
+  }
+  std::string defect = line.option_defect(command->texts, command->numbers, command->switches);
+  if (defect.empty() && line.positional().front() != "version" &&
+      line.positional().front() != "store" && !line.has("port")) {
+    defect = "--port is required";
+  }
+  return defect;
 }
 
 struct Session {
@@ -67,24 +195,20 @@ struct Session {
          command == "revoke" || command == "pause";
 }
 
-// A deterministic per-invocation seed: the exact command line and the process
-// identifier, so two invocations of the same command are two distinct processes
-// with two distinct worker boots.
-[[nodiscard]] std::uint64_t invocation_seed(const CommandLine& line) {
-  std::uint64_t digest = 1469598103934665603ull;
-  for (const std::string& token : line.positional()) {
-    for (const char character : token) {
-      digest ^= static_cast<std::uint64_t>(static_cast<unsigned char>(character));
-      digest *= 1099511628211ull;
-    }
-  }
-  digest ^= static_cast<std::uint64_t>(_getpid()) * 2654435761ull;
-  return digest;
+// One seed per invocation, never repeated by another one.  The process identifier
+// does not serve: the system hands it out again, and a second invocation with the
+// boot of an earlier one is refused, because that boot is fenced permanently.
+[[nodiscard]] std::uint64_t invocation_seed() {
+  static const std::uint64_t seed = [] {
+    std::random_device source;
+    return (static_cast<std::uint64_t>(source()) << 32) | static_cast<std::uint64_t>(source());
+  }();
+  return seed;
 }
 
 int open_session(const CommandLine& line, Session& session) {
   const bool must_authenticate = is_mutation(line.positional());
-  const std::uint16_t port = static_cast<std::uint16_t>(line.u64("port", 0));
+  const std::uint16_t port = static_cast<std::uint16_t>(line.u64("port", 0, 0xFFFFu));
   std::string error;
   std::optional<RcClient> client = RcClient::connect("127.0.0.1", port, 30000, error);
   if (!client.has_value()) {
@@ -96,7 +220,11 @@ int open_session(const CommandLine& line, Session& session) {
   }
   client->set_epoch(hello.epoch);
   const std::optional<std::string> publisher_text = line.value("publisher");
-  const std::optional<std::string> boot_text = line.value("boot");
+  // For `worker fence` --boot names the worker to fence, not the operator, so the
+  // operator registers a boot of its own.
+  const bool fencing = line.positional().front() == "worker" && line.positional().back() == "fence";
+  const std::optional<std::string> boot_text =
+      fencing ? std::optional<std::string>{} : line.value("boot");
   if (must_authenticate && !publisher_text.has_value()) {
     return fail(ConditionCode::MALFORMED_IDENTITY,
                 "--publisher is required for a mutation; --boot is optional and "
@@ -119,7 +247,7 @@ int open_session(const CommandLine& line, Session& session) {
       // The CLI is a fresh process per invocation, so it is a fresh worker boot.
       // It registers itself with the full operator capability set and a fabric
       // scope; the previous invocation's boot is fenced by reincarnation.
-      const WorkerBootId boot = derive_worker_boot_id(invocation_seed(line));
+      const WorkerBootId boot = derive_worker_boot_id(invocation_seed());
       client->set_worker_boot(boot);
       PublisherRegistration registration;
       registration.publisher = *publisher;
@@ -133,16 +261,16 @@ int open_session(const CommandLine& line, Session& session) {
           static_cast<std::uint32_t>(Capability::ROLLBACK) |
           static_cast<std::uint32_t>(Capability::PUBLISH_UPSTREAM) |
           static_cast<std::uint32_t>(Capability::ADMIN);
-      registration.provenance = derive_provenance_id(invocation_seed(line));
+      registration.provenance = derive_provenance_id(invocation_seed());
       PlanMutationResult registered;
       std::string register_error;
-      if (!client->register_worker(registration, registered, register_error) ||
-          !registered.accepted()) {
-        return fail(registered.accepted() ? ConditionCode::TRANSPORT_FAILURE
-                                          : registered.conditions.empty()
-                                                ? ConditionCode::MALFORMED_IDENTITY
-                                                : registered.conditions.entries().front().code,
-                    register_error);
+      if (!client->register_worker(registration, registered, register_error)) {
+        return fail(ConditionCode::TRANSPORT_FAILURE, register_error);
+      }
+      if (!registered.accepted()) {
+        return fail(registered.conditions.empty() ? ConditionCode::MALFORMED_IDENTITY
+                                                  : registered.conditions.entries().front().code,
+                    std::string(to_string(registered.outcome)));
       }
       std::cout << "RC_CLI_REGISTER boot=" << boot.to_text() << '\n';
       session.authenticated = true;
@@ -156,7 +284,7 @@ int open_session(const CommandLine& line, Session& session) {
     }
     client->set_attempt(attempt_for(parsed));
   } else {
-    client->set_attempt(attempt_for(invocation_seed(line)));
+    client->set_attempt(attempt_for(invocation_seed()));
   }
   session.client = std::move(*client);
   session.connected = true;
@@ -223,6 +351,22 @@ int command_version() {
   return 0;
 }
 
+// The policy that the options describe.  `policy define` and `plan create` read it
+// the same way: a plan binds the exact content of the defined policy, so an option
+// only one of them knew would make a policy no plan could ever use.
+[[nodiscard]] ConvergencePolicy policy_of(const CommandLine& line, const ConvergencePolicyId& id,
+                                          OrderingMode ordering, std::string_view generation) {
+  ConvergencePolicy policy =
+      make_policy(id, ordering, line.switched("allow-bbm"),
+                  static_cast<std::uint32_t>(line.u64("parallel", 4, 0xFFFFFFFFu)),
+                  static_cast<std::uint32_t>(line.u64("retries", 2, 0xFFFFFFFFu)));
+  policy.generation = ConvergencePolicyGeneration::from_value(line.u64(generation, 1));
+  policy.require_rollback_capability = line.switched("require-rollback");
+  policy.verification = !line.has("verify") || line.switched("verify") ? VerificationMode::REQUIRED
+                                                                       : VerificationMode::NONE;
+  return policy;
+}
+
 int command_plan_create(const CommandLine& line, Session& session) {
   const std::optional<RouteBinding> source = require_binding(line, "source-");
   const std::optional<RouteBinding> target = require_binding(line, "target-");
@@ -246,22 +390,17 @@ int command_plan_create(const CommandLine& line, Session& session) {
   request.mode = PlanMode::GENERATED;
   request.source = *source;
   request.target = *target;
-  request.policy = make_policy(*policy_id, *ordering, line.has("allow-bbm"),
-                               static_cast<std::uint32_t>(line.u64("parallel", 4)),
-                               static_cast<std::uint32_t>(line.u64("retries", 2)));
-  request.policy.generation =
-      ConvergencePolicyGeneration::from_value(line.u64("policy-generation", 1));
+  request.policy = policy_of(line, *policy_id, *ordering, "policy-generation");
   request.epoch = session.client.epoch();
   request.provenance = derive_provenance_id(line.u64("attempt", 1));
-  request.accept_historical_source = line.has("historical-source");
+  request.accept_historical_source = line.switched("historical-source");
 
   PlanMutationResult result;
   std::string error;
   if (!session.client.create_plan(request, result, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_PLAN_CREATE");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_PLAN_CREATE");
 }
 
 int command_plan_show(const CommandLine& line, Session& session) {
@@ -314,7 +453,8 @@ int command_plan_list(Session& session) {
 int command_step_ready(const CommandLine& line, Session& session) {
   ReadyStepList list;
   std::string error;
-  if (!session.client.ready_steps(static_cast<std::uint32_t>(line.u64("max", 16)), list, error)) {
+  if (!session.client.ready_steps(static_cast<std::uint32_t>(line.u64("max", 16, 0xFFFFFFFFu)),
+                                  list, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
   for (const ReadyStep& step : list.steps) {
@@ -356,7 +496,7 @@ int command_step_dispatch(const CommandLine& line, Session& session) {
             << " watermark=" << dispatch.watermark.value()
             << " epoch=" << dispatch.epoch.value() << '\n';
   std::cout.flush();
-  return dispatch.accepted() ? 0 : 1;
+  return conclude(dispatch.accepted(), dispatch.outcome, dispatch.conditions);
 }
 
 int command_step_complete(const CommandLine& line, Session& session) {
@@ -392,8 +532,7 @@ int command_step_complete(const CommandLine& line, Session& session) {
   if (!session.client.complete_step(evidence, result, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_STEP_COMPLETE");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_STEP_COMPLETE");
 }
 
 // One invocation, one process, one worker boot: dispatch a step, perform the
@@ -430,8 +569,7 @@ int command_step_run(const CommandLine& line, Session& session) {
             << " generation=" << dispatch.step_generation.value()
             << " watermark=" << dispatch.watermark.value() << '\n';
   if (!dispatch.accepted()) {
-    std::cout.flush();
-    return 1;
+    return conclude(false, dispatch.outcome, dispatch.conditions);
   }
 
   JournalBackend backend;
@@ -468,14 +606,15 @@ int command_step_run(const CommandLine& line, Session& session) {
   evidence.id = derive_evidence_id(evidence);
 
   // The completion is a separate request and therefore carries its own mutation
-  // attempt identifier.
-  session.client.set_attempt(attempt_for(line.u64("attempt", 1) + 1));
+  // attempt identifier.  It has a domain of its own, so it can neither repeat for
+  // the next step nor meet the attempt of another request.
+  session.client.set_attempt(
+      derive_id<MutationAttemptId>("rc.cli.completion", line.u64("attempt", invocation_seed())));
   PlanMutationResult result;
   if (!session.client.complete_step(evidence, result, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_STEP_RUN");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_STEP_RUN");
 }
 
 int command_step_fail(const CommandLine& line, Session& session) {
@@ -493,7 +632,7 @@ int command_step_fail(const CommandLine& line, Session& session) {
   FailStepRequest request;
   request.plan = *plan;
   request.step = *step;
-  request.step_generation = TransitionStepGeneration::from_value(line.u64("step-generation", 1));
+  request.step_generation = TransitionStepGeneration::from_value(line.u64("step-generation", 0));
   request.outcome = *outcome;
   request.detail = line.value_or("detail", std::string{});
   PlanMutationResult result;
@@ -501,8 +640,7 @@ int command_step_fail(const CommandLine& line, Session& session) {
   if (!session.client.fail_step(request, result, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_STEP_FAIL");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_STEP_FAIL");
 }
 
 int command_step_reconcile(const CommandLine& line, Session& session) {
@@ -515,8 +653,10 @@ int command_step_reconcile(const CommandLine& line, Session& session) {
   if (!step.has_value()) {
     return fail(ConditionCode::MALFORMED_IDENTITY, "step");
   }
+  // Whether the work was applied is the one fact a reconciliation states, so it is
+  // never assumed.
   bool applied = false;
-  if (!parse_bool(line.value_or("applied", "0"), applied)) {
+  if (!parse_bool(line.value_or("applied", std::string{}), applied)) {
     return fail(ConditionCode::MALFORMED_PAYLOAD, "applied");
   }
   ReconcileStepRequest request;
@@ -529,8 +669,7 @@ int command_step_reconcile(const CommandLine& line, Session& session) {
   if (!session.client.reconcile_step(request, result, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_STEP_RECONCILE");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_STEP_RECONCILE");
 }
 
 int command_plan_control(const CommandLine& line, Session& session, std::string_view what) {
@@ -558,8 +697,7 @@ int command_plan_control(const CommandLine& line, Session& session, std::string_
   if (!ok) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_PLAN");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_PLAN");
 }
 
 int command_policy_define(const CommandLine& line, Session& session) {
@@ -575,23 +713,13 @@ int command_policy_define(const CommandLine& line, Session& session) {
   if (!ordering.has_value()) {
     return fail(ConditionCode::MALFORMED_PAYLOAD, "ordering");
   }
-  ConvergencePolicy policy = make_policy(*id, *ordering, line.has("allow-bbm"),
-                                         static_cast<std::uint32_t>(line.u64("parallel", 4)),
-                                         static_cast<std::uint32_t>(line.u64("retries", 2)));
-  policy.generation = ConvergencePolicyGeneration::from_value(line.u64("generation", 1));
-  policy.require_rollback_capability = line.has("require-rollback");
-  bool verify = true;
-  if (const std::optional<std::string> flag = line.value("verify"); flag.has_value()) {
-    (void)parse_bool(*flag, verify);
-  }
-  policy.verification = verify ? VerificationMode::REQUIRED : VerificationMode::NONE;
+  const ConvergencePolicy policy = policy_of(line, *id, *ordering, "generation");
   PlanMutationResult result;
   std::string error;
   if (!session.client.define_policy(policy, result, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_POLICY_DEFINE");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_POLICY_DEFINE");
 }
 
 int command_policy_list(Session& session) {
@@ -632,9 +760,9 @@ int command_explain(const CommandLine& line, Session& session) {
   if (!session.client.explain(request, response, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  std::cout << response.explanation.render();
+  std::cout << response.explanation.render() << '\n';
   std::cout.flush();
-  return response.found ? 0 : 1;
+  return response.found ? 0 : fail(ConditionCode::PLAN_UNKNOWN, plan->to_text());
 }
 
 int command_snapshot(const CommandLine& line, Session& session) {
@@ -711,7 +839,7 @@ int command_notice(const CommandLine& line, Session& session, std::string_view w
               << " superseded=" << result.plans_superseded
               << " staled_steps=" << result.steps_staled << '\n';
     std::cout.flush();
-    return result.accepted() ? 0 : 1;
+    return conclude(result.accepted(), result.outcome, result.conditions);
   }
   if (what == "path") {
     const std::optional<std::string> path_text = line.value("path");
@@ -740,7 +868,7 @@ int command_notice(const CommandLine& line, Session& session, std::string_view w
               << " examined=" << result.plans_examined
               << " invalidated=" << result.plans_invalidated << '\n';
     std::cout.flush();
-    return result.accepted() ? 0 : 1;
+    return conclude(result.accepted(), result.outcome, result.conditions);
   }
   const std::uint64_t current = line.u64("current", 0);
   if (current == 0) {
@@ -759,7 +887,7 @@ int command_notice(const CommandLine& line, Session& session, std::string_view w
             << " examined=" << result.plans_examined
             << " invalidated=" << result.plans_invalidated << '\n';
   std::cout.flush();
-  return result.accepted() ? 0 : 1;
+  return conclude(result.accepted(), result.outcome, result.conditions);
 }
 
 int command_worker(const CommandLine& line, Session& session, std::string_view what) {
@@ -808,8 +936,7 @@ int command_worker(const CommandLine& line, Session& session, std::string_view w
     if (!session.client.register_worker(registration, result, error)) {
       return fail(ConditionCode::TRANSPORT_FAILURE, error);
     }
-    print_result(result, "RC_CLI_WORKER_REGISTER");
-    return result.accepted() ? 0 : 1;
+    return conclude(result, "RC_CLI_WORKER_REGISTER");
   }
   const std::optional<std::string> boot_text = line.value("boot");
   if (!boot_text.has_value()) {
@@ -823,8 +950,7 @@ int command_worker(const CommandLine& line, Session& session, std::string_view w
   if (!session.client.fence_worker(*boot, result, error)) {
     return fail(ConditionCode::TRANSPORT_FAILURE, error);
   }
-  print_result(result, "RC_CLI_WORKER_FENCE");
-  return result.accepted() ? 0 : 1;
+  return conclude(result, "RC_CLI_WORKER_FENCE");
 }
 
 int command_store_inspect(const CommandLine& line) {
@@ -853,13 +979,11 @@ int command_store_inspect(const CommandLine& line) {
   }
   std::cout << '\n';
   std::cout.flush();
-  return defect == StoreDefect::NONE ? 0 : 1;
+  return defect == StoreDefect::NONE ? 0
+                                     : fail(condition_for(defect), std::string(to_string(defect)));
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  const CommandLine line = CommandLine::parse(argc, argv);
+int run(const CommandLine& line) {
   const std::vector<std::string>& positional = line.positional();
   if (positional.empty()) {
     print_line("usage: rc_cli <command> [options]");
@@ -870,11 +994,19 @@ int main(int argc, char** argv) {
     print_line("          worker register|fence, store inspect");
     return 2;
   }
-  if (positional[0] == "version" || line.has("version")) {
+  if (const std::string defect = command_line_defect(line); !defect.empty()) {
+    return usage_error(defect);
+  }
+  if (positional[0] == "version") {
     return command_version();
   }
   if (positional[0] == "store") {
     return command_store_inspect(line);
+  }
+
+  // Numbers that are sent in 32 bits are checked before anything is sent.
+  for (const std::string_view flag : {"parallel", "retries", "max"}) {
+    (void)line.u64(flag, 0, 0xFFFFFFFFu);
   }
 
   Session session;
@@ -951,4 +1083,13 @@ int main(int argc, char** argv) {
     return command_diff(line, session);
   }
   return fail(ConditionCode::MALFORMED_PAYLOAD, command);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const int code = run(CommandLine::parse(argc, argv));
+  std::cout.flush();
+  // A result that could not be written was not reported.
+  return code == 0 && !std::cout ? 3 : code;
 }

@@ -63,6 +63,14 @@ GraphValidation validate_dependency_graph(const std::vector<StepSpec>& steps,
 
   std::uint64_t total_dependencies = 0;
   for (const StepSpec& step : steps) {
+    const auto kind = static_cast<std::uint32_t>(step.kind);
+    const auto reversibility = static_cast<std::uint32_t>(step.reversibility);
+    if (kind == 0 || kind > kStepKindCount || reversibility == 0 ||
+        reversibility > static_cast<std::uint32_t>(Reversibility::IRREVERSIBLE)) {
+      // A stored plan with such a step could never be loaded again.
+      result.defects.push_back(GraphDefect{ConditionCode::MALFORMED_PAYLOAD, step.key(), {},
+                                           "undefined step kind or reversibility"});
+    }
     if (step.subject.empty()) {
       result.defects.push_back(
           GraphDefect{ConditionCode::MALFORMED_SUBJECT, step.key(), {}, "empty step subject"});

@@ -1,19 +1,26 @@
 #include "support.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 
 namespace rc::app {
 namespace {
 
-[[nodiscard]] std::string join(const std::vector<std::string>& parts, std::size_t from) {
+// "C:\\bin\\rc_cli.exe" becomes "RC_CLI": the prefix every line of that program
+// carries.
+[[nodiscard]] std::string program_prefix(std::string_view path) {
+  const std::size_t slash = path.find_last_of("/\\");
+  if (slash != std::string_view::npos) {
+    path.remove_prefix(slash + 1);
+  }
   std::string out;
-  for (std::size_t index = from; index < parts.size(); ++index) {
-    if (!out.empty()) {
-      out += ' ';
-    }
-    out += parts[index];
+  for (const char character : path.substr(0, path.find('.'))) {
+    out += character >= 'a' && character <= 'z' ? static_cast<char>(character - 'a' + 'A')
+                                                : character;
   }
   return out;
 }
@@ -22,6 +29,9 @@ namespace {
 
 CommandLine CommandLine::parse(int argc, char** argv) {
   CommandLine line;
+  if (argc > 0 && argv[0] != nullptr) {
+    line.program_ = program_prefix(argv[0]);
+  }
   std::size_t index = 1;
   while (index < static_cast<std::size_t>(argc)) {
     std::string token = argv[index];
@@ -80,16 +90,62 @@ std::string CommandLine::value_or(std::string_view flag, std::string fallback) c
   return *found;
 }
 
-std::uint64_t CommandLine::u64(std::string_view flag, std::uint64_t fallback) const {
+std::uint64_t CommandLine::u64(std::string_view flag, std::uint64_t fallback,
+                               std::uint64_t maximum) const {
   const std::optional<std::string> found = value(flag);
-  if (!found.has_value() || found->empty()) {
+  if (!found.has_value()) {
     return fallback;
   }
-  std::uint64_t parsed = fallback;
-  if (!parse_u64(*found, parsed)) {
-    return fallback;
+  std::uint64_t parsed = 0;
+  if (!parse_u64(*found, parsed) || parsed > maximum) {
+    print_line(program_ + "_ERROR code=MALFORMED_PAYLOAD detail=--" + std::string(flag) +
+               " needs a number up to " + std::to_string(maximum));
+    std::exit(2);
   }
   return parsed;
+}
+
+std::string CommandLine::option_defect(const std::vector<std::string_view>& texts,
+                                       const std::vector<std::string_view>& numbers,
+                                       const std::vector<std::string_view>& switches) const {
+  const auto listed = [](const std::vector<std::string_view>& names, const std::string& flag) {
+    return std::find(names.begin(), names.end(), flag) != names.end();
+  };
+  std::set<std::string> seen;
+  for (std::size_t index = 0; index < flags_.size(); ++index) {
+    const std::string& flag = flags_[index];
+    const std::string& given = values_[index];
+    if (!seen.insert(flag).second) {
+      return "--" + flag + " is given twice";
+    }
+    if (listed(texts, flag)) {
+      if (given.empty()) {
+        return "--" + flag + " needs a value";
+      }
+    } else if (listed(numbers, flag)) {
+      std::uint64_t parsed = 0;
+      if (!parse_u64(given, parsed)) {
+        return "--" + flag + " needs a number";
+      }
+    } else if (listed(switches, flag)) {
+      bool parsed = false;
+      if (!given.empty() && !parse_bool(given, parsed)) {
+        return "--" + flag + " takes no value or a boolean";
+      }
+    } else {
+      return "--" + flag + " is not an option of this command";
+    }
+  }
+  return {};
+}
+
+bool CommandLine::switched(std::string_view flag) const {
+  const std::optional<std::string> found = value(flag);
+  if (!found.has_value()) {
+    return false;
+  }
+  bool parsed = true;
+  return found->empty() || (parse_bool(*found, parsed) && parsed);
 }
 
 bool parse_u64(std::string_view text, std::uint64_t& out) {

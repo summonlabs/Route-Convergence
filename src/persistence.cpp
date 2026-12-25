@@ -1,10 +1,18 @@
 #include "rc/persistence.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <system_error>
 #include <thread>
+
+#if defined(_WIN32)
+#include <io.h>
+#include <share.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "rc/bytes.hpp"
 #include "rc/version.hpp"
@@ -13,6 +21,40 @@ namespace rc {
 namespace {
 
 constexpr char kMagic[kStoreMagicBytes] = {'R', 'C', 'O', 'N', 'V', 'G', 'O', 'V'};
+
+// A file that another program holds for a moment (a scan, an indexer) is waited
+// for up to about 2 s: this many attempts, 20 ms apart.
+constexpr int kBusyAttempts = 100;
+
+[[nodiscard]] std::FILE* open_for_writing(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  for (int attempt = 0;; ++attempt) {
+    std::FILE* const file = _wfsopen(path.c_str(), L"wb", _SH_DENYNO);
+    if (file != nullptr || errno != EACCES || attempt >= kBusyAttempts) {
+      return file;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+#else
+  return std::fopen(path.c_str(), "wb");
+#endif
+}
+
+// Writes the image and hands it to the device.  Without the last step a power
+// loss after the rename could leave the new name on a file without its content.
+[[nodiscard]] bool write_and_flush(std::FILE* file, std::span<const std::uint8_t> image) {
+  if (!image.empty() && std::fwrite(image.data(), 1, image.size(), file) != image.size()) {
+    return false;
+  }
+  if (std::fflush(file) != 0) {
+    return false;
+  }
+#if defined(_WIN32)
+  return _commit(_fileno(file)) == 0;
+#else
+  return fsync(fileno(file)) == 0;
+#endif
+}
 
 }  // namespace
 
@@ -133,7 +175,7 @@ StoreDefect read_store_file(const std::filesystem::path& path, std::vector<std::
                             std::string& error) {
   std::error_code code;
   if (!std::filesystem::exists(path, code)) {
-    error = "store file does not exist";
+    error = code ? "store file could not be examined" : "store file does not exist";
     return StoreDefect::IO_ERROR;
   }
   std::ifstream stream(path, std::ios::binary);
@@ -169,17 +211,14 @@ StoreDefect write_store_file_atomic(const std::filesystem::path& path,
   temporary += ".tmp";
 
   {
-    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (!stream) {
+    std::FILE* const file = open_for_writing(temporary);
+    if (file == nullptr) {
       error = "store temporary file could not be created";
       return StoreDefect::IO_ERROR;
     }
-    if (!image.empty()) {
-      stream.write(reinterpret_cast<const char*>(image.data()),
-                   static_cast<std::streamsize>(image.size()));
-    }
-    stream.flush();
-    if (!stream) {
+    const bool written = write_and_flush(file, image);
+    if (std::fclose(file) != 0 || !written) {
+      std::filesystem::remove(temporary, code);
       error = "store temporary file could not be written";
       return StoreDefect::IO_ERROR;
     }
@@ -204,7 +243,7 @@ StoreDefect write_store_file_atomic(const std::filesystem::path& path,
 #else
     const bool transient = false;
 #endif
-    if (!transient || attempt >= 100) {
+    if (!transient || attempt >= kBusyAttempts) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));

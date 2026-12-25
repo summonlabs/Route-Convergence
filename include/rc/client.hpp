@@ -24,9 +24,16 @@ class RcClient {
   RcClient(const RcClient&) = delete;
   RcClient& operator=(const RcClient&) = delete;
 
+  // Only the loopback interface is supported: any other host is refused.
+  // `deadline_ms` bounds the wait for each answer, `limits` what is sent and what is
+  // accepted: a coordinator with larger limits than the default ones is only readable
+  // with its own.
   [[nodiscard]] static std::optional<RcClient> connect(const std::string& host, std::uint16_t port,
-                                                      std::uint32_t deadline_ms, std::string& error);
+                                                      std::uint32_t deadline_ms, std::string& error,
+                                                      const ConvergenceLimits& limits = {});
 
+  // False once the connection is closed.  An exchange that breaks off (no answer in
+  // time, a transport failure, a fence, an answer to something else) closes it.
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] bool hello(HelloResponseBody& out, std::string& error);
 

@@ -24,12 +24,18 @@ BackendOutcome JournalBackend::apply(const StepExecutionRequest& request, std::s
   if (scripted == scripted_.end()) {
     scripted = scripted_.find("*:" + request.step.to_text());
   }
+  std::optional<BackendOutcome> success;
   if (scripted != scripted_.end()) {
     const BackendOutcome outcome = scripted->second;
     scripted_.erase(scripted);
     detail = "scripted ";
     detail += to_string(outcome);
-    return outcome;
+    if (!is_backend_success(outcome)) {
+      return outcome;
+    }
+    // A scripted success is journaled like any other: the journal never reports
+    // an operation as applied that it does not hold.
+    success = outcome;
   }
 
   for (const Entry& entry : entries_) {
@@ -53,6 +59,9 @@ BackendOutcome JournalBackend::apply(const StepExecutionRequest& request, std::s
   entry.path_generation = request.target.path_authority_generation;
   entries_.push_back(entry);
   ++applied_;
+  if (success.has_value()) {
+    return *success;
+  }
   detail = "applied ";
   detail += to_string(request.spec.kind);
   return BackendOutcome::APPLIED;

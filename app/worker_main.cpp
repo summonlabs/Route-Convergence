@@ -5,9 +5,13 @@
 // commits structured completion evidence.  A fresh process is a fresh
 // WorkerBootId: the previous boot of the same publisher is fenced permanently.
 
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "rc/client.hpp"
@@ -36,6 +40,13 @@ struct WorkerConfig {
   std::string scripted_step;
 };
 
+// Different in every process, so that what one worker process has done never answers
+// for the next one.
+[[nodiscard]] std::uint64_t fresh_seed() {
+  std::random_device source;
+  return (static_cast<std::uint64_t>(source()) << 32) | static_cast<std::uint64_t>(source());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -44,28 +55,50 @@ int main(int argc, char** argv) {
   const CommandLine line = CommandLine::parse(argc, argv);
   if (line.has("help")) {
     print_line("usage: rc_worker --port N --publisher-seed N --boot-seed N [--scope KIND]");
-    print_line("                 [--route HEX] [--capabilities a,b,c] [--max-steps N]");
+    print_line("                 [--route HEX] [--plan HEX] [--capabilities a,b,c]");
+    print_line("                 [--max-steps N] [--journal-entries N] [--exit-when-idle 0|1]");
     print_line("                 [--hold] [--die-after-dispatch] [--wait-fence]");
     print_line("                 [--outcome applied|ambiguous|retryable|permanent|unsupported]");
     print_line("                 [--outcome-step HEX]");
     return 0;
   }
 
+  std::string problem = line.option_defect(
+      {"host", "scope", "route", "plan", "capabilities", "outcome", "outcome-step"},
+      {"port", "publisher-seed", "boot-seed", "max-steps", "journal-entries"},
+      {"hold", "die-after-dispatch", "wait-fence", "exit-when-idle"});
+  if (problem.empty() && !line.positional().empty()) {
+    problem = "unexpected argument " + line.positional().front();
+  }
+  if (problem.empty() && line.u64("port", 0, 65535) == 0) {
+    problem = "--port is required";
+  }
+  if (problem.empty() && line.has("outcome-step")) {
+    if (!line.has("outcome")) {
+      problem = "--outcome-step needs --outcome";
+    } else if (!parse_id<TransitionStepId>(line.value_or("outcome-step", std::string{}))
+                    .has_value()) {
+      problem = "--outcome-step needs an identity";
+    }
+  }
+  if (!problem.empty()) {
+    print_line("RC_WORKER_ERROR code=MALFORMED_PAYLOAD detail=" + problem);
+    return 2;
+  }
+
   WorkerConfig config;
   config.host = line.value_or("host", config.host);
   config.port = static_cast<std::uint16_t>(line.u64("port", 0));
   config.publisher_seed = line.u64("publisher-seed", 1);
-  config.boot_seed = line.u64("boot-seed", 1);
-  config.max_steps = static_cast<std::uint32_t>(line.u64("max-steps", 64));
-  config.journal_entries = static_cast<std::uint32_t>(line.u64("journal-entries", 4096));
-  config.hold_after_dispatch = line.has("hold");
-  config.die_after_dispatch = line.has("die-after-dispatch");
-  config.wait_for_fence = line.has("wait-fence");
-  bool exit_when_idle = true;
-  if (const std::optional<std::string> flag = line.value("exit-when-idle"); flag.has_value()) {
-    (void)parse_bool(*flag, exit_when_idle);
-  }
-  config.exit_when_idle = exit_when_idle;
+  // A fresh process is a fresh WorkerBootId unless the caller names one.
+  config.boot_seed = line.has("boot-seed") ? line.u64("boot-seed", 1) : fresh_seed();
+  config.max_steps = static_cast<std::uint32_t>(line.u64("max-steps", 64, 0xFFFFFFFFull));
+  config.journal_entries =
+      static_cast<std::uint32_t>(line.u64("journal-entries", 4096, 0xFFFFFFFFull));
+  config.hold_after_dispatch = line.switched("hold");
+  config.die_after_dispatch = line.switched("die-after-dispatch");
+  config.wait_for_fence = line.switched("wait-fence");
+  config.exit_when_idle = !line.has("exit-when-idle") || line.switched("exit-when-idle");
 
   if (const std::optional<std::string> scope = line.value("scope"); scope.has_value()) {
     const std::optional<ScopeKind> parsed = parse_scope(*scope);
@@ -87,8 +120,12 @@ int main(int argc, char** argv) {
       }
       current.push_back(character);
     }
-    if (!current.empty()) {
-      capability_names.push_back(current);
+    capability_names.push_back(current);
+    for (const std::string& name : capability_names) {
+      if (parse_capabilities({name}) == 0) {
+        print_line("RC_WORKER_ERROR code=MALFORMED_PAYLOAD detail=capabilities:" + name);
+        return 2;
+      }
     }
   }
   config.capabilities = capability_names.empty()
@@ -127,8 +164,11 @@ int main(int argc, char** argv) {
   client->set_publisher(publisher);
   client->set_worker_boot(boot);
   // Registration, dispatch and completion are three different requests, so each
-  // carries its own mutation attempt identifier.
-  client->set_attempt(attempt_for(config.boot_seed * 1000003ull + 999983ull));
+  // carries its own mutation attempt identifier.  A process that comes back with the
+  // same boot must not repeat those of its predecessor: a repeated registration would
+  // be answered from memory instead of making the boot live again.
+  const std::uint64_t process_seed = fresh_seed();
+  client->set_attempt(attempt_for(process_seed));
 
   AuthorityScope scope = AuthorityScope::deny_all();
   if (config.scope == ScopeKind::ROUTE) {
@@ -194,7 +234,11 @@ int main(int argc, char** argv) {
       return 3;
     }
     if (ready.steps.empty()) {
-      break;
+      if (config.exit_when_idle) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      continue;
     }
     const ReadyStep& candidate = ready.steps.front();
     attempt_counter += 1;
@@ -214,6 +258,11 @@ int main(int argc, char** argv) {
     if (!client->dispatch_step(dispatch_request, dispatch, error)) {
       print_line("RC_WORKER_ERROR code=" + error + " detail=dispatch");
       return 3;
+    }
+    if (dispatch.outcome == Outcome::IDEMPOTENT) {
+      // An earlier process with this boot has used the attempt for the same step; this
+      // dispatch did nothing.
+      continue;
     }
     print_line("RC_WORKER_DISPATCH plan=" + candidate.plan.to_text() +
                " step=" + candidate.step.to_text() +
@@ -277,12 +326,14 @@ int main(int argc, char** argv) {
     evidence.step_generation = dispatch.step_generation;
     evidence.attempt = dispatch_authority.attempt;
     // The completion is a distinct request, so it carries its own attempt id.
-    client->set_attempt(attempt_for((config.boot_seed * 1000003ull) + attempt_counter + 500000ull));
+    client->set_attempt(attempt_for(process_seed + attempt_counter));
     evidence.epoch = dispatch.epoch;
     evidence.publisher = publisher;
     evidence.worker_boot = boot;
     evidence.outcome = outcome;
     evidence.dispatch_watermark = dispatch.watermark;
+    evidence.applied_route_generation = dispatch.spec.route_generation;
+    evidence.observed_path_authority_generation = dispatch.spec.path_authority_generation;
     evidence.detail = detail;
     evidence.id = derive_evidence_id(evidence);
 

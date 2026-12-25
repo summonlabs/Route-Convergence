@@ -11,7 +11,16 @@ struct RcClient::Impl {
   WorkerBootId worker_boot;
   MutationAttemptId attempt;
   AuthorityScope scope;
+  ConvergenceLimits limits;
+  std::uint32_t deadline_ms = 30000;
   std::atomic<std::uint64_t> sequence{0};
+
+  // Ends the connection after an exchange that broke off: a late answer must never be
+  // taken for the answer to a later request.
+  bool give_up() {
+    connection.close();
+    return false;
+  }
 };
 
 RcClient::RcClient() = default;
@@ -28,9 +37,12 @@ RcClient& RcClient::operator=(RcClient&& other) noexcept {
 }
 
 std::optional<RcClient> RcClient::connect(const std::string& host, std::uint16_t port,
-                                          std::uint32_t deadline_ms, std::string& error) {
-  (void)host;
-  (void)deadline_ms;
+                                          std::uint32_t deadline_ms, std::string& error,
+                                          const ConvergenceLimits& limits) {
+  if (host != "127.0.0.1" && host != "localhost") {
+    error = "only the loopback interface is supported";
+    return std::nullopt;
+  }
   std::optional<TcpConnection> connection = connect_loopback(port, error);
   if (!connection.has_value()) {
     return std::nullopt;
@@ -38,6 +50,9 @@ std::optional<RcClient> RcClient::connect(const std::string& host, std::uint16_t
   RcClient client;
   client.impl_ = std::make_unique<Impl>();
   client.impl_->connection = std::move(*connection);
+  client.impl_->connection.set_send_budget(deadline_ms);
+  client.impl_->deadline_ms = deadline_ms;
+  client.impl_->limits = limits;
   error.clear();
   return client;
 }
@@ -103,6 +118,10 @@ bool RcClient::round_trip(WireMessageId request_id, const std::vector<std::uint8
     error = "client is not connected";
     return false;
   }
+  if (payload.size() > impl_->limits.max_frame_bytes) {
+    error = "frame exceeds the configured frame limit";
+    return false;
+  }
   Envelope request;
   request.message = request_id;
   request.sequence = impl_->sequence.fetch_add(1) + 1;
@@ -111,32 +130,32 @@ bool RcClient::round_trip(WireMessageId request_id, const std::vector<std::uint8
   request.worker_boot = impl_->worker_boot;
   request.attempt = impl_->attempt;
   request.payload = payload;
-  if (!write_frame(impl_->connection, request, ConvergenceLimits{}, error)) {
-    return false;
+  if (!write_frame(impl_->connection, request, impl_->limits, error)) {
+    return impl_->give_up();
   }
   Envelope reply;
   const WireDefect defect =
-      read_frame(impl_->connection, ConvergenceLimits{}, 30000, reply, error);
+      read_frame(impl_->connection, impl_->limits, impl_->deadline_ms, reply, error);
   if (defect != WireDefect::NONE) {
     error = std::string(to_string(defect));
-    return false;
+    return impl_->give_up();
   }
   if (reply.message == WireMessageId::FENCE_NOTICE) {
     error = "session was fenced by the coordinator";
-    return false;
+    return impl_->give_up();
   }
   if (reply.message == WireMessageId::ERROR) {
     ErrorBody body;
-    if (decode_payload(reply.payload, ConvergenceLimits{}, body)) {
+    if (decode_payload(reply.payload, impl_->limits, body)) {
       error = std::string(to_string(body.code));
     } else {
       error = "coordinator rejected the request";
     }
     return false;
   }
-  if (reply.message != expected) {
+  if (reply.message != expected || reply.sequence != request.sequence) {
     error = "unexpected response message";
-    return false;
+    return impl_->give_up();
   }
   response = std::move(reply);
   return true;
@@ -147,7 +166,7 @@ bool RcClient::hello(HelloResponseBody& out, std::string& error) {
   if (!round_trip(WireMessageId::HELLO, {}, WireMessageId::HELLO_RESPONSE, response, error)) {
     return false;
   }
-  if (!decode_payload(response.payload, ConvergenceLimits{}, out)) {
+  if (!decode_payload(response.payload, impl_->limits, out)) {
     error = "malformed hello response";
     return false;
   }
@@ -161,7 +180,7 @@ bool RcClient::hello(HelloResponseBody& out, std::string& error) {
     if (!round_trip(message, encode_payload(value), expected, response, error)) {     \
       return false;                                                                   \
     }                                                                                 \
-    if (!decode_payload(response.payload, ConvergenceLimits{}, out)) {                \
+    if (!decode_payload(response.payload, impl_->limits, out)) {                \
       error = "malformed " + std::string(to_string(expected)) + " payload (" +        \
               std::to_string(response.payload.size()) + " bytes)";                    \
       return false;                                                                   \
@@ -215,7 +234,7 @@ bool RcClient::list_policies(PolicyListBody& out, std::string& error) {
                   response, error)) {
     return false;
   }
-  if (!decode_payload(response.payload, ConvergenceLimits{}, out)) {
+  if (!decode_payload(response.payload, impl_->limits, out)) {
     error = "malformed policy list payload";
     return false;
   }
@@ -228,7 +247,7 @@ bool RcClient::list_plans(PlanList& out, std::string& error) {
                   error)) {
     return false;
   }
-  if (!decode_payload(response.payload, ConvergenceLimits{}, out)) {
+  if (!decode_payload(response.payload, impl_->limits, out)) {
     error = "malformed plan list payload";
     return false;
   }
@@ -243,7 +262,7 @@ bool RcClient::ready_steps(std::uint32_t max_steps, ReadyStepList& out, std::str
                   WireMessageId::STEP_READY_RESPONSE, response, error)) {
     return false;
   }
-  if (!decode_payload(response.payload, ConvergenceLimits{}, out)) {
+  if (!decode_payload(response.payload, impl_->limits, out)) {
     error = "malformed STEP_READY_RESPONSE payload (" +
             std::to_string(response.payload.size()) + " bytes)";
     return false;
@@ -261,7 +280,7 @@ bool RcClient::diff(const ConvergencePlanId& plan, ConvergencePlanGeneration fro
                   WireMessageId::DIFF_RESPONSE, response, error)) {
     return false;
   }
-  if (!decode_payload(response.payload, ConvergenceLimits{}, out)) {
+  if (!decode_payload(response.payload, impl_->limits, out)) {
     error = "malformed diff payload";
     return false;
   }
@@ -274,7 +293,7 @@ bool RcClient::explain(const ExplainRequest& request, ExplainResponse& out, std:
                   WireMessageId::EXPLAIN_RESPONSE, response, error)) {
     return false;
   }
-  if (!decode_payload(response.payload, ConvergenceLimits{}, out)) {
+  if (!decode_payload(response.payload, impl_->limits, out)) {
     error = "malformed explanation payload";
     return false;
   }
@@ -291,10 +310,10 @@ bool RcClient::wait_for_fence(std::string& error) {
     // The read budget is deliberately unlimited: a worker waits for an
     // authoritative fence, it does not guess and it does not poll.
     const WireDefect defect =
-        read_frame(impl_->connection, ConvergenceLimits{}, 0xFFFFFFFFu, reply, error);
+        read_frame(impl_->connection, impl_->limits, kUnlimitedMs, reply, error);
     if (defect != WireDefect::NONE) {
       error = std::string(to_string(defect));
-      return false;
+      return impl_->give_up();
     }
     if (reply.message == WireMessageId::FENCE_NOTICE) {
       error.clear();

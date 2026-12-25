@@ -9,6 +9,24 @@ namespace {
 constexpr char kFrameMagic[4] = {'R', 'C', 'F', '1'};
 constexpr std::size_t kBlobBytes = 1u << 20;
 
+// Bounds of the short texts, enforced by the decoders and therefore kept by the
+// encoders: an answer with a longer text could not be read at all, and the
+// reason it carries would be lost.
+constexpr std::size_t kConditionSubjectBytes = 128;
+constexpr std::size_t kErrorDetailBytes = 256;
+
+// The highest condition code that exists.
+constexpr std::uint32_t kLastConditionCode =
+    static_cast<std::uint32_t>(ConditionCode::GRAPH_INVALID);
+
+// The outcome numbers have a gap: 24 to 29 were never assigned.
+[[nodiscard]] constexpr bool is_known_outcome(std::uint32_t raw) noexcept {
+  return (raw >= static_cast<std::uint32_t>(Outcome::PLAN_CREATED) &&
+          raw <= static_cast<std::uint32_t>(Outcome::EPOCH_ADVANCED)) ||
+         (raw >= static_cast<std::uint32_t>(Outcome::STALE_PLAN) &&
+          raw <= static_cast<std::uint32_t>(Outcome::INTERNAL_ERROR));
+}
+
 template <class T>
 [[nodiscard]] bool decode_value_any(Decoder& decoder, const ConvergenceLimits& limits, T& out) {
   if constexpr (requires { decode_value(decoder, limits, out); }) {
@@ -23,7 +41,7 @@ void encode_conditions(Encoder& encoder, const ConditionList& conditions) {
   encoder.u32(static_cast<std::uint32_t>(conditions.entries().size()));
   for (const Condition& condition : conditions.entries()) {
     encoder.u32(static_cast<std::uint32_t>(condition.code));
-    encoder.text(condition.subject);
+    encoder.text(std::string_view(condition.subject).substr(0, kConditionSubjectBytes));
     encoder.u64(condition.observed);
     encoder.u64(condition.expected);
   }
@@ -36,24 +54,27 @@ void encode_conditions(Encoder& encoder, const ConditionList& conditions) {
   if (!decoder.u32(count) || count > limits.max_explanation_entries) {
     return false;
   }
+  std::vector<Condition> entries;
   for (std::uint32_t index = 0; index < count; ++index) {
-    std::uint32_t code = 0;
     Condition condition;
-    if (!decoder.u32(code) || code > 92) {
+    if (!decode_value(decoder, condition)) {
       return false;
     }
-    condition.code = static_cast<ConditionCode>(code);
-    if (!decoder.text(condition.subject, 128) || !decoder.u64(condition.observed) ||
-        !decoder.u64(condition.expected)) {
-      return false;
-    }
-    out.add(std::move(condition));
+    entries.push_back(std::move(condition));
   }
   bool truncated = false;
   if (!decoder.boolean(truncated)) {
     return false;
   }
-  (void)truncated;
+  // A list that was cut at the sender stays marked as cut: it is rebuilt with
+  // exactly its own length as the bound, and one more entry sets the mark.
+  out = ConditionList(truncated ? count : limits.max_explanation_entries);
+  for (Condition& condition : entries) {
+    out.add(std::move(condition));
+  }
+  if (truncated) {
+    out.add(Condition{});
+  }
   return true;
 }
 
@@ -676,7 +697,8 @@ bool decode_value(Decoder& decoder, PlanChange& out) {
   }
   out.reason = static_cast<ChangeReason>(reason);
   if (!decoder.u64(generation) || !decoder.u64(convergence) || !decoder.u32(condition) ||
-      !decoder.fixed16(step) || !decoder.u32(step_state) || step_state == 0 ||
+      condition > kLastConditionCode || !decoder.fixed16(step) || !decoder.u32(step_state) ||
+      step_state == 0 ||
       step_state > kStepLifecycleCount || !decoder.u64(out.observed) ||
       !decoder.u64(out.expected)) {
     return false;
@@ -691,18 +713,19 @@ bool decode_value(Decoder& decoder, PlanChange& out) {
 
 void encode_value(Encoder& encoder, const Condition& value) {
   encoder.u32(static_cast<std::uint32_t>(value.code));
-  encoder.text(value.subject);
+  encoder.text(std::string_view(value.subject).substr(0, kConditionSubjectBytes));
   encoder.u64(value.observed);
   encoder.u64(value.expected);
 }
 
 bool decode_value(Decoder& decoder, Condition& out) {
   std::uint32_t code = 0;
-  if (!decoder.u32(code) || code > 92) {
+  if (!decoder.u32(code) || code > kLastConditionCode) {
     return false;
   }
   out.code = static_cast<ConditionCode>(code);
-  return decoder.text(out.subject, 128) && decoder.u64(out.observed) && decoder.u64(out.expected);
+  return decoder.text(out.subject, kConditionSubjectBytes) && decoder.u64(out.observed) &&
+         decoder.u64(out.expected);
 }
 
 void encode_value(Encoder& encoder, const ConditionList& value) {
@@ -838,7 +861,7 @@ bool decode_value(Decoder& decoder, const ConvergenceLimits& limits, PlanMutatio
   std::array<std::uint8_t, 16> plan{};
   std::array<std::uint8_t, 16> step{};
   std::array<std::uint8_t, 32> digest{};
-  if (!decoder.u32(outcome) || outcome == 0 || outcome > 64 || !decoder.fixed16(plan) ||
+  if (!decoder.u32(outcome) || !is_known_outcome(outcome) || !decoder.fixed16(plan) ||
       !decoder.fixed16(step) || !decoder.u64(plan_generation) || !decoder.u64(step_generation) ||
       !decoder.u64(convergence) || !decoder.raw(digest)) {
     return false;
@@ -1156,7 +1179,8 @@ bool decode_value(Decoder& decoder, const ConvergenceLimits& limits, Convergence
   out.from_generation = ConvergencePlanGeneration::from_value(from);
   out.to_generation = ConvergencePlanGeneration::from_value(to);
   std::uint32_t count = 0;
-  if (!decoder.u32(count) || count > limits.max_explanation_entries) {
+  // A diff is derived from the bounded plan history, so that is its bound.
+  if (!decoder.u32(count) || count > limits.max_history_per_plan) {
     return false;
   }
   for (std::uint32_t index = 0; index < count; ++index) {
@@ -1200,13 +1224,18 @@ bool decode_value(Decoder& decoder, const ConvergenceLimits& limits, ExplainResp
   if (!decoder.boolean(out.found) || !decoder.text(subject, 256)) {
     return false;
   }
-  out.explanation = Explanation(subject, limits.max_explanation_entries);
   ConditionList conditions(limits.max_explanation_entries);
   if (!decode_conditions(decoder, limits, conditions)) {
     return false;
   }
+  out.explanation = Explanation(
+      subject, conditions.truncated() ? static_cast<std::uint32_t>(conditions.entries().size())
+                                      : limits.max_explanation_entries);
   for (const Condition& condition : conditions.entries()) {
     out.explanation.add(condition);
+  }
+  if (conditions.truncated()) {
+    out.explanation.add(Condition{});
   }
   return true;
 }
@@ -1306,7 +1335,7 @@ bool decode_value(Decoder& decoder, const ConvergenceLimits& limits, StepDispatc
   std::uint64_t generation = 0;
   std::uint64_t watermark = 0;
   std::uint64_t epoch = 0;
-  if (!decoder.u32(outcome) || outcome == 0 || outcome > 64 || !decoder.fixed16(plan) ||
+  if (!decoder.u32(outcome) || !is_known_outcome(outcome) || !decoder.fixed16(plan) ||
       !decoder.fixed16(step) || !decoder.u64(generation) || !decoder.u64(watermark) ||
       !decoder.u64(epoch)) {
     return false;
@@ -1398,7 +1427,7 @@ bool decode_value(Decoder& decoder, const ConvergenceLimits& limits, NoticeResul
   std::uint32_t outcome = 0;
   std::uint64_t epoch = 0;
   std::uint64_t convergence = 0;
-  if (!decoder.u32(outcome) || outcome == 0 || outcome > 64 || !decoder.u64(epoch) ||
+  if (!decoder.u32(outcome) || !is_known_outcome(outcome) || !decoder.u64(epoch) ||
       !decoder.u64(convergence) || !decoder.u32(out.plans_examined) ||
       !decoder.u32(out.plans_invalidated) || !decoder.u32(out.plans_superseded) ||
       !decoder.u32(out.steps_staled)) {
@@ -1477,6 +1506,7 @@ bool decode_value(Decoder& decoder, EpochChangeNotice& out) {
   }                                                                                        \
   bool decode_payload(std::span<const std::uint8_t> bytes,                                 \
                       const ConvergenceLimits& limits, type& out) {                        \
+    out = type{};                                                                          \
     Decoder decoder(bytes, static_cast<std::size_t>(limits.max_frame_bytes));              \
     if (!decode_value_any(decoder, limits, out) || decoder.failed()) {                     \
       return false;                                                                        \
@@ -1536,6 +1566,7 @@ std::vector<std::uint8_t> encode_payload(const PlanList& value) {
 
 bool decode_payload(std::span<const std::uint8_t> bytes, const ConvergenceLimits& limits,
                     PlanList& out) {
+  out = PlanList{};
   Decoder decoder(bytes, static_cast<std::size_t>(limits.max_frame_bytes));
   std::uint32_t count = 0;
   if (!decoder.u32(count) || count > limits.max_batch_size) {
@@ -1577,6 +1608,7 @@ std::vector<std::uint8_t> encode_payload(const SnapshotBody& value) {
 
 bool decode_payload(std::span<const std::uint8_t> bytes, const ConvergenceLimits& limits,
                     SnapshotBody& out) {
+  out = SnapshotBody{};
   Decoder decoder(bytes, static_cast<std::size_t>(limits.max_frame_bytes));
   if (!decoder.boolean(out.found) || !decode_value(decoder, limits, out.snapshot)) {
     return false;
@@ -1613,6 +1645,7 @@ std::vector<std::uint8_t> encode_payload(const DiffBody& value) {
 
 bool decode_payload(std::span<const std::uint8_t> bytes, const ConvergenceLimits& limits,
                     DiffBody& out) {
+  out = DiffBody{};
   Decoder decoder(bytes, static_cast<std::size_t>(limits.max_frame_bytes));
   if (!decoder.boolean(out.found) || !decode_value(decoder, limits, out.diff)) {
     return false;
@@ -1631,9 +1664,11 @@ std::vector<std::uint8_t> encode_payload(const PolicyListBody& value) {
 
 bool decode_payload(std::span<const std::uint8_t> bytes, const ConvergenceLimits& limits,
                     PolicyListBody& out) {
+  out = PolicyListBody{};
   Decoder decoder(bytes, static_cast<std::size_t>(limits.max_frame_bytes));
   std::uint32_t count = 0;
-  if (!decoder.u32(count) || count > 4096) {
+  // The registry has no configured bound, so only the bytes present limit it.
+  if (!decoder.u32(count)) {
     return false;
   }
   for (std::uint32_t index = 0; index < count; ++index) {
@@ -1757,7 +1792,7 @@ std::vector<std::uint8_t> encode_payload(const ErrorBody& value) {
   Encoder encoder(1024);
   encoder.u32(static_cast<std::uint32_t>(value.code));
   encoder.u32(static_cast<std::uint32_t>(value.outcome));
-  encoder.text(value.detail);
+  encoder.text(std::string_view(value.detail).substr(0, kErrorDetailBytes));
   return encoder.take();
 }
 
@@ -1767,7 +1802,7 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const ConvergenceLimits
   std::uint32_t code = 0;
   std::uint32_t outcome = 0;
   if (!decoder.u32(code) || code > 92 || !decoder.u32(outcome) || outcome > 64 ||
-      !decoder.text(out.detail, 256)) {
+      !decoder.text(out.detail, kErrorDetailBytes)) {
     return false;
   }
   out.code = static_cast<ConditionCode>(code);

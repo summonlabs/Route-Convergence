@@ -189,6 +189,10 @@ class ConvergenceGovernor {
   PlanMutationResult revoke_plan(const ConvergencePlanId& plan, const AuthorityContext& authority);
 
   // --- upstream notices ---
+  // Whether this authority may publish a fact about `route`; a nil route asks about a
+  // path.  A feed asks before it changes the observation that a notice announces.
+  [[nodiscard]] bool may_publish_upstream(const RouteId& route,
+                                          const AuthorityContext& authority) const;
   NoticeResult note_route_change(const RouteChangeNotice& notice,
                                  const AuthorityContext& authority);
   NoticeResult note_path_change(const PathChangeNotice& notice, const AuthorityContext& authority);

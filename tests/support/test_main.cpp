@@ -5,4 +5,6 @@
 #define RC_STRINGIFY_IMPL(value) #value
 #define RC_STRINGIFY(value) RC_STRINGIFY_IMPL(value)
 
-int main() { return ::rc::test::run_all(RC_STRINGIFY(RC_TEST_SUITE_NAME)); }
+int main(int argc, char** argv) {
+  return ::rc::test::run_all(RC_STRINGIFY(RC_TEST_SUITE_NAME), argc > 1 ? argv[1] : "");
+}

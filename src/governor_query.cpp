@@ -44,7 +44,7 @@ namespace {
   return true;
 }
 
-[[nodiscard]] DiffKind diff_kind_of(const PlanChange& change, bool convergence_completed) {
+[[nodiscard]] DiffKind diff_kind_of(const PlanChange& change) {
   switch (change.reason) {
     case ChangeReason::CREATE:
       return DiffKind::PLAN_CREATED;
@@ -57,8 +57,9 @@ namespace {
     case ChangeReason::ROLLBACK_STEP:
       return DiffKind::STEP_STATE_CHANGED;
     case ChangeReason::COMPLETE_STEP:
-      return convergence_completed ? DiffKind::CONVERGENCE_COMPLETED
-                                   : DiffKind::STEP_STATE_CHANGED;
+      // The completion of one step names it; the completion of the plan names none.
+      return change.step.is_nil() ? DiffKind::CONVERGENCE_COMPLETED
+                                  : DiffKind::STEP_STATE_CHANGED;
     case ChangeReason::STEP_READY:
       return DiffKind::PREREQUISITE_SATISFIED;
     case ChangeReason::INVALIDATE:
@@ -82,11 +83,13 @@ namespace {
     case ChangeReason::REVALIDATE:
       return DiffKind::CURRENTNESS_CHANGED;
     case ChangeReason::SUPERSEDE:
-      return DiffKind::TARGET_SUPERSEDED;
+      // Without a condition only the successor was recorded, the plan itself was
+      // not superseded.
+      return change.condition == ConditionCode::NONE ? DiffKind::LINEAGE_CHANGED
+                                                     : DiffKind::TARGET_SUPERSEDED;
     case ChangeReason::ROLLBACK_REQUESTED:
       return DiffKind::ROLLBACK_ENTERED;
-    case ChangeReason::ROLLBACK_COMPLETED:
-      return DiffKind::CONVERGENCE_COMPLETED;
+    case ChangeReason::ROLLBACK_COMPLETED:  // The plan that was rolled back did not converge.
     case ChangeReason::REVOKE:
     case ChangeReason::RETIRE:
     case ChangeReason::PAUSE:
@@ -107,6 +110,12 @@ void add_step_conditions(const ConvergencePlan& plan, const TransitionStep& step
   explanation.add(make_condition(ConditionCode::NONE, "step_state", 0, 0));
   explanation.add(make_condition(ConditionCode::NONE, to_string(step.state), step.generation.value(),
                                  step.attempts));
+  if (step.last_condition != ConditionCode::NONE) {
+    explanation.add(make_condition(step.last_condition, step.spec.key().render()));
+  }
+  if (!step.is_satisfied() && !plan_lifecycle_allows(plan.lifecycle, PlanEvent::DISPATCH)) {
+    explanation.add(make_condition(ConditionCode::LIFECYCLE_DENIED, to_string(plan.lifecycle)));
+  }
   if (step.state == StepLifecycle::DISPATCHED) {
     explanation.add(make_condition(ConditionCode::NONE, "dispatch_watermark",
                                    step.dispatch_watermark.value(), plan.watermark.value()));
@@ -201,9 +210,7 @@ std::optional<ConvergenceDiff> ConvergenceGovernor::diff(const ConvergencePlanId
       continue;
     }
     DiffEntry diff_entry;
-    const bool final_entry = index + 1 == record.history.size();
-    diff_entry.kind = diff_kind_of(
-        change, final_entry && record.lifecycle == PlanLifecycle::COMPLETED);
+    diff_entry.kind = diff_kind_of(change);
     diff_entry.plan_generation = change.plan_generation;
     diff_entry.convergence_generation = change.convergence_generation;
     diff_entry.step = change.step;
@@ -254,7 +261,32 @@ ExplainResponse ConvergenceGovernor::explain(const ExplainRequest& request) cons
         response.explanation.add(make_condition(ConditionCode::REVALIDATION_REQUIRED,
                                                 std::string(to_string(cause))));
       }
-      response.explanation.add(make_condition(ConditionCode::NONE, "stale_steps", 0, 0));
+      response.explanation.add(make_condition(
+          ConditionCode::NONE, "stale_steps",
+          static_cast<std::uint64_t>(std::count_if(
+              plan.steps.begin(), plan.steps.end(),
+              [](const TransitionStep& item) { return item.state == StepLifecycle::STALE; })),
+          0));
+      if (!plan_lifecycle_allows(plan.lifecycle, PlanEvent::DISPATCH)) {
+        // Why it does not proceed: the last recorded reason and every step that
+        // failed or waits for reconciliation.
+        for (auto change = plan.history.rbegin(); change != plan.history.rend(); ++change) {
+          if (change->condition != ConditionCode::NONE) {
+            response.explanation.add(make_condition(change->condition, to_string(change->reason)));
+            break;
+          }
+        }
+        for (const TransitionStep& candidate : plan.steps) {
+          if (candidate.state == StepLifecycle::FAILED ||
+              candidate.state == StepLifecycle::RECONCILIATION_REQUIRED) {
+            response.explanation.add(make_condition(ConditionCode::STEP_NOT_READY,
+                                                    candidate.spec.key().render(),
+                                                    static_cast<std::uint64_t>(candidate.state),
+                                                    static_cast<std::uint64_t>(
+                                                        StepLifecycle::READY)));
+          }
+        }
+      }
       break;
     case ExplainKind::STEP:
       if (step == nullptr) {
@@ -263,8 +295,25 @@ ExplainResponse ConvergenceGovernor::explain(const ExplainRequest& request) cons
       }
       add_step_conditions(plan, *step, response.explanation);
       break;
-    case ExplainKind::READINESS:
+    case ExplainKind::READINESS: {
+      const bool dispatchable = plan_lifecycle_allows(plan.lifecycle, PlanEvent::DISPATCH);
+      if (!dispatchable) {
+        response.explanation.add(
+            make_condition(ConditionCode::LIFECYCLE_DENIED, to_string(plan.lifecycle)));
+      }
       for (const TransitionStep& candidate : plan.steps) {
+        if (candidate.state == StepLifecycle::READY && !dispatchable) {
+          continue;
+        }
+        if (candidate.state != StepLifecycle::READY && candidate.state != StepLifecycle::PENDING &&
+            !candidate.is_satisfied()) {
+          response.explanation.add(make_condition(ConditionCode::STEP_NOT_READY,
+                                                  candidate.spec.key().render(),
+                                                  static_cast<std::uint64_t>(candidate.state),
+                                                  static_cast<std::uint64_t>(
+                                                      StepLifecycle::READY)));
+          continue;
+        }
         if (candidate.state == StepLifecycle::READY) {
           response.explanation.add(make_condition(ConditionCode::NONE,
                                                   candidate.spec.key().render(),
@@ -287,6 +336,7 @@ ExplainResponse ConvergenceGovernor::explain(const ExplainRequest& request) cons
         }
       }
       break;
+    }
     case ExplainKind::PREREQUISITE:
       if (step == nullptr) {
         response.explanation.add(make_condition(ConditionCode::STEP_UNKNOWN, "step"));
@@ -333,22 +383,35 @@ ExplainResponse ConvergenceGovernor::explain(const ExplainRequest& request) cons
     case ExplainKind::ROLLBACK:
       response.explanation.add(make_condition(ConditionCode::NONE, "rollback_required",
                                               plan.rollback_required ? 1 : 0, 0));
-      response.explanation.add(make_condition(ConditionCode::NONE, "rollback_plan",
-                                              plan.rollback_plan.bytes()[15],
-                                              plan.predecessor.bytes()[15]));
+      response.explanation.add(make_condition(ConditionCode::NONE,
+                                              "rollback_plan/" + plan.rollback_plan.to_text()));
+      response.explanation.add(make_condition(ConditionCode::NONE,
+                                              "predecessor/" + plan.predecessor.to_text()));
       response.explanation.add(
           make_condition(ConditionCode::NONE, to_string(plan.lifecycle), 0, 0));
       break;
-    case ExplainKind::STALENESS:
+    case ExplainKind::STALENESS: {
       if (plan.currentness.is_current()) {
-        response.explanation.add(make_condition(ConditionCode::NONE, "current"));
-        break;
+        if (plan.lifecycle != PlanLifecycle::REVALIDATION_REQUIRED) {
+          response.explanation.add(make_condition(ConditionCode::NONE, "current"));
+          break;
+        }
+        response.explanation.add(
+            make_condition(ConditionCode::REVALIDATION_REQUIRED, to_string(plan.lifecycle)));
       }
       for (const CurrentnessCause cause : plan.currentness.causes()) {
         response.explanation.add(make_condition(ConditionCode::REVALIDATION_REQUIRED,
                                                 std::string(to_string(cause))));
       }
+      // Which generation made it stale: the present observation against a copy.
+      ConvergencePlan copy = plan;
+      ConditionList moved(state.options.limits.max_explanation_entries);
+      (void)recompute_currentness(state, copy, moved);
+      for (const Condition& condition : moved.entries()) {
+        response.explanation.add(condition);
+      }
       break;
+    }
     case ExplainKind::COMPLETION:
       for (const TransitionStep& candidate : plan.steps) {
         if (candidate.spec.mandatory && !candidate.is_satisfied()) {
@@ -364,10 +427,10 @@ ExplainResponse ConvergenceGovernor::explain(const ExplainRequest& request) cons
       }
       break;
     case ExplainKind::AUTHORITY:
-      response.explanation.add(make_condition(ConditionCode::NONE, "owner_publisher",
-                                              plan.owner_publisher.bytes()[15], 0));
-      response.explanation.add(make_condition(ConditionCode::NONE, "owner_boot",
-                                              plan.owner_boot.bytes()[15], 0));
+      response.explanation.add(make_condition(
+          ConditionCode::NONE, "owner_publisher/" + plan.owner_publisher.to_text()));
+      response.explanation.add(
+          make_condition(ConditionCode::NONE, "owner_boot/" + plan.owner_boot.to_text()));
       response.explanation.add(make_condition(ConditionCode::NONE, "bound_epoch",
                                               plan.bound_epoch.value(), state.epoch.value()));
       response.explanation.add(make_condition(ConditionCode::NONE, "authority_generation",
@@ -416,7 +479,11 @@ namespace {
     }
     const std::uint32_t plan_bound =
         std::min(plan.policy.max_parallel_steps, state.options.limits.max_parallel_steps);
+    // Steps in flight use the parallel budget of the plan as well.
     std::uint32_t taken = 0;
+    for (const TransitionStep& step : plan.steps) {
+      taken += step.state == StepLifecycle::DISPATCHED ? 1u : 0u;
+    }
     for (const TransitionStep& step : plan.steps) {
       if (step.state != StepLifecycle::READY) {
         continue;

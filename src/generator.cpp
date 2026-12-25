@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -69,8 +70,12 @@ struct Builder {
     }
   }
 
-  void bind_route(RouteBinding binding) {
+  // The steps that remove the old state, or verify that it is gone, name the
+  // route generation being removed; every other step names the target.
+  void bind_route(const RouteBinding& source, const RouteBinding& target) {
     for (StepSpec& step : steps) {
+      const bool old_side = is_break_step(step.kind) || step.kind == StepKind::VERIFY_REMOVAL;
+      const RouteBinding& binding = old_side ? source : target;
       step.route = binding.route;
       step.route_generation = binding.generation;
     }
@@ -131,6 +136,44 @@ void serialise_to_bound(std::vector<StepSpec>& steps, std::uint32_t bound) {
     }
   }
 }
+
+// Transitive prerequisites by position, resolved once for a whole step list.
+class Prerequisites {
+ public:
+  explicit Prerequisites(const std::vector<StepSpec>& steps) : direct_(steps.size()) {
+    std::map<StepKey, std::size_t> index;
+    for (std::size_t position = 0; position < steps.size(); ++position) {
+      index.emplace(steps[position].key(), position);
+    }
+    for (std::size_t position = 0; position < steps.size(); ++position) {
+      for (const StepKey& dependency : steps[position].depends_on) {
+        const auto entry = index.find(dependency);
+        if (entry != index.end()) {
+          direct_[position].push_back(entry->second);
+        }
+      }
+    }
+  }
+
+  // Marks every step that has to complete before the step at `start`.
+  [[nodiscard]] std::vector<bool> of(std::size_t start) const {
+    std::vector<bool> before(direct_.size(), false);
+    std::vector<std::size_t> stack = direct_[start];
+    while (!stack.empty()) {
+      const std::size_t position = stack.back();
+      stack.pop_back();
+      if (before[position]) {
+        continue;
+      }
+      before[position] = true;
+      stack.insert(stack.end(), direct_[position].begin(), direct_[position].end());
+    }
+    return before;
+  }
+
+ private:
+  std::vector<std::vector<std::size_t>> direct_;
+};
 
 [[nodiscard]] std::vector<StepSpec> generate_make_before_break(const RouteBinding& source,
                                                               const RouteBinding& target,
@@ -226,11 +269,8 @@ void serialise_to_bound(std::vector<StepSpec>& steps, std::uint32_t bound) {
   (void)withdraw;
 
   if (verify) {
-    StepSpec& removal =
-        builder.add(StepKind::VERIFY_REMOVAL, source.route.to_text(), Reversibility::OBSERVATION,
-                    static_cast<std::uint32_t>(ConflictDomain::TARGET_STATE), true, true, true);
-    removal.route = source.route;
-    removal.route_generation = source.generation;
+    builder.add(StepKind::VERIFY_REMOVAL, source.route.to_text(), Reversibility::OBSERVATION,
+                static_cast<std::uint32_t>(ConflictDomain::TARGET_STATE), true, true, true);
     builder.require(StepKind::VERIFY_REMOVAL, {builder.find(StepKind::WITHDRAW_OLD_ROUTE)->key()});
   }
 
@@ -245,7 +285,7 @@ void serialise_to_bound(std::vector<StepSpec>& steps, std::uint32_t bound) {
                        StepKind::DEACTIVATE_OLD_PATH, StepKind::WITHDRAW_OLD_ROUTE,
                        StepKind::VERIFY_REMOVAL});
 
-  builder.bind_route(target);
+  builder.bind_route(source, target);
   return std::vector<StepSpec>(builder.steps.begin(), builder.steps.end());
 }
 
@@ -287,11 +327,9 @@ void serialise_to_bound(std::vector<StepSpec>& steps, std::uint32_t bound) {
 
   StepKey anchor = builder.find(StepKind::WITHDRAW_OLD_ROUTE)->key();
   if (verify) {
-    StepSpec& removal =
+    const StepSpec& removal =
         builder.add(StepKind::VERIFY_REMOVAL, source.route.to_text(), Reversibility::OBSERVATION,
                     static_cast<std::uint32_t>(ConflictDomain::TARGET_STATE), true, true, true);
-    removal.route = source.route;
-    removal.route_generation = source.generation;
     builder.require(StepKind::VERIFY_REMOVAL, {anchor});
     anchor = removal.key();
   }
@@ -363,7 +401,7 @@ void serialise_to_bound(std::vector<StepSpec>& steps, std::uint32_t bound) {
                        StepKind::DEACTIVATE_OLD_PATH, StepKind::WITHDRAW_OLD_ROUTE,
                        StepKind::VERIFY_REMOVAL});
 
-  builder.bind_route(target);
+  builder.bind_route(source, target);
   return std::vector<StepSpec>(builder.steps.begin(), builder.steps.end());
 }
 
@@ -443,69 +481,93 @@ GraphValidation validate_policy_conformance(const std::vector<StepSpec>& steps,
     return nullptr;
   };
 
-  const StepSpec* validate_target = find(StepKind::VALIDATE_TARGET);
-  if (validate_target == nullptr) {
+  if (find(StepKind::VALIDATE_TARGET) == nullptr) {
     result.defects.push_back(GraphDefect{ConditionCode::DEPENDENCY_MISSING, {}, {},
                                          "plan has no VALIDATE_TARGET step"});
     result.ok = false;
     return result;
   }
-  const StepSpec* finalise = find(StepKind::FINALIZE);
-  if (finalise == nullptr) {
+  if (find(StepKind::FINALIZE) == nullptr) {
     result.defects.push_back(
         GraphDefect{ConditionCode::DEPENDENCY_MISSING, {}, {}, "plan has no FINALIZE step"});
     result.ok = false;
     return result;
   }
 
-  if (policy.ordering == OrderingMode::MAKE_BEFORE_BREAK) {
-    const StepSpec* anchor = find(StepKind::VERIFY_NEW_STATE);
-    if (anchor == nullptr) {
-      anchor = find(StepKind::ACTIVATE_NEW_PATH);
+  // One side of the transition is finished, with its verification, before the
+  // other side starts.  Every step of the first side counts: a plan that waits for
+  // one of them and not for the rest would open a gap without a carrying path.
+  const Prerequisites prerequisites(steps);
+  const bool make_first = policy.ordering == OrderingMode::MAKE_BEFORE_BREAK;
+  const StepKind confirmation =
+      make_first ? StepKind::VERIFY_NEW_STATE : StepKind::VERIFY_REMOVAL;
+  const auto on_first_side = [make_first](StepKind kind) {
+    return make_first ? is_make_step(kind) : is_break_step(kind);
+  };
+
+  // Verification steps that run after the whole first side.
+  std::vector<std::size_t> confirming;
+  for (std::size_t position = 0; position < steps.size(); ++position) {
+    if (steps[position].kind != confirmation) {
+      continue;
     }
-    if (anchor == nullptr) {
-      anchor = find(StepKind::INSTALL_NEW_ROUTE);
+    const std::vector<bool> before = prerequisites.of(position);
+    bool complete = true;
+    for (std::size_t other = 0; other < steps.size() && complete; ++other) {
+      complete = !on_first_side(steps[other].kind) || before[other];
     }
-    for (const StepSpec& step : steps) {
-      if (!is_break_step(step.kind)) {
-        continue;
-      }
-      if (anchor == nullptr ||
-          !depends_transitively_on(steps, step.key(), anchor->key())) {
-        result.defects.push_back(GraphDefect{
-            ConditionCode::BREAK_BEFORE_MAKE_NOT_PERMITTED, step.key(),
-            anchor != nullptr ? anchor->key() : StepKey{},
-            "make-before-break requires the break step to follow target activation"});
-      }
-    }
-  } else {
-    const StepSpec* anchor = find(StepKind::VERIFY_REMOVAL);
-    if (anchor == nullptr) {
-      anchor = find(StepKind::WITHDRAW_OLD_ROUTE);
-    }
-    if (anchor == nullptr) {
-      anchor = find(StepKind::DEACTIVATE_OLD_PATH);
-    }
-    for (const StepSpec& step : steps) {
-      if (!is_make_step(step.kind)) {
-        continue;
-      }
-      if (anchor == nullptr || !depends_transitively_on(steps, step.key(), anchor->key())) {
-        result.defects.push_back(GraphDefect{
-            ConditionCode::BREAK_BEFORE_MAKE_NOT_PERMITTED, step.key(),
-            anchor != nullptr ? anchor->key() : StepKey{},
-            "break-before-make requires the make step to follow old-state removal"});
-      }
+    if (complete) {
+      confirming.push_back(position);
     }
   }
 
-  for (const StepSpec& step : steps) {
-    if (step.kind == StepKind::FINALIZE || !step.mandatory) {
+  for (std::size_t position = 0; position < steps.size(); ++position) {
+    const StepSpec& step = steps[position];
+    if (!(make_first ? is_break_step(step.kind) : is_make_step(step.kind))) {
       continue;
     }
-    if (!depends_transitively_on(steps, finalise->key(), step.key())) {
-      result.defects.push_back(GraphDefect{ConditionCode::PREREQUISITE_INCOMPLETE, finalise->key(),
-                                           step.key(),
+    const std::vector<bool> before = prerequisites.of(position);
+    bool established = false;
+    std::optional<StepKey> missing;
+    for (std::size_t other = 0; other < steps.size(); ++other) {
+      const StepKind kind = steps[other].kind;
+      const bool required = on_first_side(kind) || kind == confirmation ||
+                            (make_first && kind == StepKind::VALIDATE_TARGET);
+      if (!required) {
+        continue;
+      }
+      if (before[other]) {
+        established = established || (kind != StepKind::VALIDATE_TARGET &&
+                                      kind != StepKind::PREPARE_NEW_STATE &&
+                                      kind != StepKind::INSTALL_NEW_GROUP);
+      } else if (!missing.has_value() || steps[other].key() < *missing) {
+        missing = steps[other].key();
+      }
+    }
+    const bool confirmed =
+        policy.verification != VerificationMode::REQUIRED ||
+        std::any_of(confirming.begin(), confirming.end(),
+                    [&before](std::size_t other) { return before[other]; });
+    if (established && !missing.has_value() && confirmed) {
+      continue;
+    }
+    result.defects.push_back(GraphDefect{
+        ConditionCode::BREAK_BEFORE_MAKE_NOT_PERMITTED, step.key(), missing.value_or(StepKey{}),
+        make_first ? "make-before-break requires the break step to follow target activation"
+                   : "break-before-make requires the make step to follow old-state removal"});
+  }
+
+  for (std::size_t position = 0; position < steps.size(); ++position) {
+    if (steps[position].kind != StepKind::FINALIZE) {
+      continue;
+    }
+    const std::vector<bool> before = prerequisites.of(position);
+    for (std::size_t other = 0; other < steps.size(); ++other) {
+      if (steps[other].kind == StepKind::FINALIZE || !steps[other].mandatory || before[other]) {
+        continue;
+      }
+      result.defects.push_back(GraphDefect{ConditionCode::PREREQUISITE_INCOMPLETE,
+                                           steps[position].key(), steps[other].key(),
                                            "FINALIZE does not wait for a mandatory step"});
     }
   }

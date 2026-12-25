@@ -18,6 +18,32 @@ template <class Id>
   return Id::from_bytes(raw);
 }
 
+// The most specific reason for an invalidation, so that the plan history can tell
+// a moved route from a moved dependency.
+[[nodiscard]] ConditionCode invalidation_condition(const Currentness& currentness) {
+  struct Reason {
+    CurrentnessCause cause;
+    ConditionCode code;
+  };
+  static constexpr Reason kReasons[] = {
+      {CurrentnessCause::STALE_TARGET_ROUTE, ConditionCode::TARGET_ROUTE_STALE},
+      {CurrentnessCause::STALE_PATH_AUTHORITY, ConditionCode::PATH_AUTHORITY_STALE},
+      {CurrentnessCause::STALE_MULTIPATH_SET, ConditionCode::MULTIPATH_SET_STALE},
+      {CurrentnessCause::STALE_ECMP_GENERATION, ConditionCode::ECMP_GENERATION_STALE},
+      {CurrentnessCause::STALE_ASSIGNMENT_GENERATION, ConditionCode::ASSIGNMENT_GENERATION_STALE},
+      {CurrentnessCause::STALE_WEIGHT_POLICY, ConditionCode::WEIGHT_POLICY_STALE},
+      {CurrentnessCause::STALE_POLICY_GENERATION, ConditionCode::POLICY_GENERATION_STALE},
+      {CurrentnessCause::STALE_EPOCH, ConditionCode::AUTHORITY_EPOCH_STALE},
+      {CurrentnessCause::FENCED_PUBLISHER, ConditionCode::WORKER_FENCED},
+  };
+  for (const Reason& reason : kReasons) {
+    if (currentness.has(reason.cause)) {
+      return reason.code;
+    }
+  }
+  return ConditionCode::REVALIDATION_REQUIRED;
+}
+
 }  // namespace
 
 ConvergenceGovernor::ConvergenceGovernor(RouteFabricView& routes, PathAuthorityView& paths,
@@ -366,6 +392,9 @@ bool touch_plan(GovernorState& state, ConvergencePlan& plan, ChangeReason reason
     if (!next.has_value()) {
       plan.currentness.add(CurrentnessCause::REVALIDATION_REQUIRED);
       plan.last_condition = ConditionCode::GENERATION_EXHAUSTED;
+      // The digest follows the content even here: a stored plan whose digest does
+      // not describe it makes the whole store unreadable.
+      plan.digest = ConvergenceGovernor::plan_content_digest(plan);
       return false;
     }
     plan.generation = *next;
@@ -462,7 +491,13 @@ void stale_in_flight_steps_of_boot(GovernorState& state, const WorkerBootId& boo
         staled = true;
       }
     }
-    if (!staled || is_terminal_lifecycle(plan.lifecycle)) {
+    if (!staled) {
+      continue;
+    }
+    if (is_terminal_lifecycle(plan.lifecycle)) {
+      // The plan keeps its lifecycle; the stale step is still a recorded change.
+      (void)touch_plan(state, plan, reason, ConditionCode::WORKER_FENCED, TransitionStepId{});
+      reindex_plan(state, plan);
       continue;
     }
     invalidate_plan(state, plan, CurrentnessCause::FENCED_PUBLISHER, reason);
@@ -485,11 +520,12 @@ void invalidate_plan(GovernorState& state, ConvergencePlan& plan, CurrentnessCau
   }
   stale_in_flight_steps(state, plan);
   ++state.stats.plans_invalidated;
-  (void)touch_plan(state, plan, reason, ConditionCode::REVALIDATION_REQUIRED, TransitionStepId{});
+  (void)touch_plan(state, plan, reason, invalidation_condition(plan.currentness),
+                   TransitionStepId{});
   reindex_plan(state, plan);
 }
 
-bool recompute_currentness(GovernorState& state, ConvergencePlan& plan,
+bool recompute_currentness(const GovernorState& state, ConvergencePlan& plan,
                            ConditionList& conditions) {
   Currentness computed;
   const Currentness previous = plan.currentness;
@@ -527,6 +563,12 @@ bool recompute_currentness(GovernorState& state, ConvergencePlan& plan,
       computed.add(CurrentnessCause::STALE_TARGET_ROUTE);
       conditions.add(
           make_condition(ConditionCode::TARGET_ROUTE_STALE, plan.key.route.to_text(), 0, 1));
+    } else if (!(observed->path == plan.target.path)) {
+      // The published generation leads over another path than the one this plan
+      // would activate.
+      computed.add(CurrentnessCause::STALE_TARGET_ROUTE);
+      conditions.add(
+          make_condition(ConditionCode::TARGET_ROUTE_STALE, plan.target.path.to_text()));
     }
     if (!observed->legal) {
       computed.add(CurrentnessCause::STALE_TARGET_ROUTE);
@@ -612,7 +654,10 @@ bool recompute_currentness(GovernorState& state, ConvergencePlan& plan,
   // dispatch or complete anything, and the *steps* it had in flight are marked
   // stale where that happens; the plan itself is not invalidated for having been
   // owned by a process that exited.
-  if (previous.has(CurrentnessCause::REVALIDATION_REQUIRED)) {
+  // A plan that waits for revalidation is not current until it was revalidated,
+  // also when the cause that invalidated it is gone.
+  if (previous.has(CurrentnessCause::REVALIDATION_REQUIRED) ||
+      plan.lifecycle == PlanLifecycle::REVALIDATION_REQUIRED) {
     computed.add(CurrentnessCause::REVALIDATION_REQUIRED);
   }
 
@@ -624,7 +669,9 @@ void fence_boot(GovernorState& state, const WorkerBootId& boot, ChangeReason rea
   if (boot.is_nil()) {
     return;
   }
-  state.fenced_boots.insert(boot);
+  if (!state.fenced_boots.insert(boot).second) {
+    return;  // Fenced before: nothing changes, so no generation moves.
+  }
   for (auto& entry : state.workers) {
     if (entry.second.registration.worker_boot == boot) {
       entry.second.live = false;
@@ -750,6 +797,14 @@ ConvergenceSnapshot build_snapshot(const GovernorState& state, const Convergence
     entry.reversibility = step.spec.reversibility;
     entry.conflict_domains = step.spec.conflict_domains;
     entry.last_evidence = step.last_evidence;
+    // Only an outcome a backend reported: a step recovered in flight has none.
+    if (step.last_condition == ConditionCode::AMBIGUOUS_SIDE_EFFECT) {
+      entry.last_outcome = BackendOutcome::AMBIGUOUS;
+    } else if (step.state == StepLifecycle::FAILED) {
+      entry.last_outcome = step.last_condition == ConditionCode::BACKEND_UNSUPPORTED
+                               ? BackendOutcome::UNSUPPORTED
+                               : BackendOutcome::PERMANENT_FAILURE;
+    }
     entry.last_attempt = step.last_attempt;
     entry.dispatch_watermark = step.dispatch_watermark;
     entry.dispatch_epoch = step.dispatch_epoch;
@@ -770,7 +825,8 @@ ConvergenceSnapshot build_snapshot(const GovernorState& state, const Convergence
         break;
       }
     }
-    entry.executable = entry.prerequisites_satisfied && step.state == StepLifecycle::READY;
+    entry.executable = entry.prerequisites_satisfied && step.state == StepLifecycle::READY &&
+                       plan_lifecycle_allows(plan.lifecycle, PlanEvent::DISPATCH);
     snapshot.steps.push_back(std::move(entry));
   }
 

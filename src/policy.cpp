@@ -29,6 +29,12 @@ bool ConvergencePolicy::is_coherent(std::string& reason) const {
     reason = "policy identity or generation is malformed";
     return false;
   }
+  if ((ordering != OrderingMode::MAKE_BEFORE_BREAK &&
+       ordering != OrderingMode::BREAK_BEFORE_MAKE) ||
+      (verification != VerificationMode::REQUIRED && verification != VerificationMode::NONE)) {
+    reason = "ordering or verification mode is undefined";
+    return false;
+  }
   if (ordering == OrderingMode::MAKE_BEFORE_BREAK) {
     if (!allow_overlap) {
       reason = "MAKE_BEFORE_BREAK requires allow_overlap";

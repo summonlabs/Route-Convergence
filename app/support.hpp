@@ -23,13 +23,27 @@ class CommandLine {
   [[nodiscard]] bool has(std::string_view flag) const;
   [[nodiscard]] std::optional<std::string> value(std::string_view flag) const;
   [[nodiscard]] std::string value_or(std::string_view flag, std::string fallback) const;
-  [[nodiscard]] std::uint64_t u64(std::string_view flag, std::uint64_t fallback) const;
+  // The number given for `flag`, or `fallback` when the flag is absent.  A value
+  // that is not a decimal number up to `maximum` is never replaced: the program
+  // reports it as <PROGRAM>_ERROR and ends with exit code 2.
+  [[nodiscard]] std::uint64_t u64(std::string_view flag, std::uint64_t fallback,
+                                  std::uint64_t maximum = 0xFFFFFFFFFFFFFFFFull) const;
+  // Names the first defect of the given options, or returns an empty string: an
+  // option that is in none of the three lists, one given twice, a text or number
+  // option without a value, a malformed number, or a switch whose value is not a
+  // boolean.
+  [[nodiscard]] std::string option_defect(const std::vector<std::string_view>& texts,
+                                          const std::vector<std::string_view>& numbers,
+                                          const std::vector<std::string_view>& switches) const;
+  // True when the switch is given, alone or with a true value.
+  [[nodiscard]] bool switched(std::string_view flag) const;
   [[nodiscard]] const std::vector<std::string>& positional() const noexcept {
     return positional_;
   }
   [[nodiscard]] const std::vector<std::string>& unknown() const noexcept { return unknown_; }
 
  private:
+  std::string program_ = "RC";
   std::vector<std::string> flags_;
   std::vector<std::string> values_;
   std::vector<std::string> positional_;

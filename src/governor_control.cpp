@@ -16,10 +16,30 @@ void apply_epoch_locked(GovernorState& state) {
   }
 }
 
+// True when the external effect of the step exists or may exist.  A step that was
+// dispatched and never answered for may have been applied: it is in flight, went
+// stale in flight, waits for reconciliation, or was re-armed after it went stale.
+// A step that was reported failed or reconciled as not applied is known.
+[[nodiscard]] bool may_be_applied(const TransitionStep& step) {
+  switch (step.state) {
+    case StepLifecycle::COMPLETED:
+    case StepLifecycle::DISPATCHED:
+    case StepLifecycle::STALE:
+    case StepLifecycle::RECONCILIATION_REQUIRED:
+      return true;
+    case StepLifecycle::PENDING:
+    case StepLifecycle::READY:
+      return step.attempts != 0 && (step.last_change == ChangeReason::REVALIDATE ||
+                                    step.last_change == ChangeReason::STEP_READY);
+    default:
+      return false;
+  }
+}
+
 [[nodiscard]] std::set<StepKind> applied_mutations(const ConvergencePlan& plan) {
   std::set<StepKind> kinds;
   for (const TransitionStep& step : plan.steps) {
-    if (step.state != StepLifecycle::COMPLETED) {
+    if (!may_be_applied(step)) {
       continue;
     }
     if (is_observation_step(step.spec.kind) || step.spec.kind == StepKind::FINALIZE) {
@@ -146,6 +166,43 @@ void apply_epoch_locked(GovernorState& state) {
   return pruned;
 }
 
+// Applies an epoch and reports which plans and steps it reached.
+void advance_epoch(GovernorState& state, CoordinatorEpoch next, ProvenanceId provenance,
+                   NoticeResult& result) {
+  for (const auto& entry : state.plans) {
+    ++result.plans_examined;
+    if (!is_terminal_lifecycle(entry.second.lifecycle)) {
+      ++result.plans_invalidated;
+    }
+  }
+  const std::uint64_t staled = state.stats.steps_staled;
+  apply_epoch(state, next, ChangeReason::EPOCH_ADVANCE, provenance);
+  result.steps_staled = static_cast<std::uint32_t>(state.stats.steps_staled - staled);
+}
+
+// Re-observes one plan after a notice.  A notice that shows nothing new leaves the
+// plan as it is, so a repeated notice moves nothing.
+void reobserve_plan(GovernorState& state, ConvergencePlan& plan, NoticeResult& result) {
+  const Currentness before = plan.currentness;
+  ConditionList conditions(state.options.limits.max_explanation_entries);
+  if (!recompute_currentness(state, plan, conditions)) {
+    if (!already_invalidated(plan, before)) {
+      invalidate_plan(state, plan, CurrentnessCause::REVALIDATION_REQUIRED,
+                      ChangeReason::INVALIDATE);
+      ++result.plans_invalidated;
+    }
+    for (const Condition& item : conditions.entries()) {
+      result.conditions.add(item);
+    }
+    return;
+  }
+  if (!(plan.currentness == before)) {
+    (void)touch_plan(state, plan, ChangeReason::REVALIDATE, ConditionCode::NONE,
+                     TransitionStepId{});
+    reindex_plan(state, plan);
+  }
+}
+
 }  // namespace
 
 PlanMutationResult ConvergenceGovernor::revalidate_plan(const ConvergencePlanId& plan_id,
@@ -175,34 +232,62 @@ PlanMutationResult ConvergenceGovernor::revalidate_plan(const ConvergencePlanId&
     return replay;
   }
 
+  // An ended plan is never revalidated, and the refusal changes nothing.
+  if (plan.lifecycle == PlanLifecycle::SUPERSEDED) {
+    return make_result(state, Outcome::SUPERSEDED, plan);
+  }
+  if (is_terminal_lifecycle(plan.lifecycle)) {
+    return rejection(Outcome::LIFECYCLE_VIOLATION, ConditionCode::LIFECYCLE_DENIED,
+                     to_string(plan.lifecycle));
+  }
+  PlanMutationResult moved;
+  if (expected_plan_moved(plan, authority, moved)) {
+    return moved;
+  }
+
   // Revalidation re-establishes the epoch binding first, then checks everything
   // else.  Otherwise a plan bound to an older epoch could never be revalidated.
   const CoordinatorEpoch previous_bound_epoch = plan.bound_epoch;
+  const Currentness previous_currentness = plan.currentness;
   plan.bound_epoch = state.epoch;
-  plan.currentness.remove(CurrentnessCause::STALE_EPOCH);
 
   ConditionList conditions(state.options.limits.max_explanation_entries);
   const bool current = recompute_currentness(state, plan, conditions);
   if (!current) {
     plan.bound_epoch = previous_bound_epoch;
-    plan.currentness.add(CurrentnessCause::STALE_EPOCH);
+    if (!(previous_bound_epoch == state.epoch)) {
+      plan.currentness.add(CurrentnessCause::STALE_EPOCH);
+    }
     const std::optional<RouteBinding> observed = state.routes.observe_route(plan.key.route);
     if (observed.has_value() &&
-        observed->generation.value() > plan.key.target_generation.value()) {
+        observed->generation.value() > expected_observation(plan).value()) {
       supersede_entry(state, plan.id, ChangeReason::SUPERSEDE, ConvergencePlanId{});
       return make_result(state, Outcome::SUPERSEDED, plan);
     }
-    const std::optional<PlanLifecycle> failed =
+    std::optional<PlanLifecycle> failed =
         apply_plan_event(plan.lifecycle, PlanEvent::REVALIDATE_FAIL, PlanTransitionInputs{});
-    if (failed.has_value()) {
-      plan.lifecycle = *failed;
+    if (!failed.has_value()) {
+      // A plan that was still running loses its authority here like on any other
+      // observation that it is no longer current.
+      failed = apply_plan_event(plan.lifecycle, PlanEvent::INVALIDATE, PlanTransitionInputs{});
     }
-    if (advance_convergence(state)) {
-      plan.watermark = state.convergence;
+    const bool in_flight =
+        std::any_of(plan.steps.begin(), plan.steps.end(), [](const TransitionStep& step) {
+          return step.state == StepLifecycle::DISPATCHED;
+        });
+    if (in_flight || !(plan.currentness == previous_currentness) ||
+        failed.value_or(plan.lifecycle) != plan.lifecycle) {
+      plan.lifecycle = failed.value_or(plan.lifecycle);
+      if (advance_convergence(state)) {
+        plan.watermark = state.convergence;
+      }
+      // The watermark fences the work in flight, so the steps are marked stale:
+      // the next revalidation re-arms them instead of losing them.
+      stale_in_flight_steps(state, plan);
+      (void)touch_plan(state, plan, ChangeReason::REVALIDATE,
+                       ConditionCode::REVALIDATION_REQUIRED, TransitionStepId{});
+      reindex_plan(state, plan);
     }
-    (void)touch_plan(state, plan, ChangeReason::REVALIDATE,
-                     ConditionCode::REVALIDATION_REQUIRED, TransitionStepId{});
-    reindex_plan(state, plan);
     PlanMutationResult result = make_result(state, Outcome::REVALIDATION_REQUIRED, plan);
     for (const Condition& item : conditions.entries()) {
       result.conditions.add(item);
@@ -213,7 +298,10 @@ PlanMutationResult ConvergenceGovernor::revalidate_plan(const ConvergencePlanId&
     return result;
   }
 
-  plan.currentness.remove(CurrentnessCause::REVALIDATION_REQUIRED);
+  const auto restore = [&plan, previous_bound_epoch, previous_currentness] {
+    plan.bound_epoch = previous_bound_epoch;
+    plan.currentness = previous_currentness;
+  };
   PlanTransitionInputs inputs;
   inputs.target_current = true;
   inputs.dependency_current = true;
@@ -221,13 +309,26 @@ PlanMutationResult ConvergenceGovernor::revalidate_plan(const ConvergencePlanId&
   const std::optional<PlanLifecycle> ok =
       apply_plan_event(plan.lifecycle, PlanEvent::REVALIDATE_OK, inputs);
   if (!ok.has_value()) {
+    restore();
     return rejection(Outcome::LIFECYCLE_VIOLATION, ConditionCode::LIFECYCLE_DENIED,
                      to_string(plan.lifecycle));
   }
+  if (!advance_authority(state, plan)) {
+    restore();
+    return rejection(Outcome::GENERATION_EXHAUSTED, ConditionCode::GENERATION_EXHAUSTED,
+                     "authority");
+  }
+  plan.currentness.remove(CurrentnessCause::REVALIDATION_REQUIRED);
   plan.lifecycle = *ok;
   // Every step that went stale while authority was suspended returns to PENDING
   // and is re-readied below; a step that already completed keeps its completion.
   for (TransitionStep& step : plan.steps) {
+    if (step.state == StepLifecycle::DISPATCHED) {
+      // Work dispatched before a pause is still valid, so the plan resumes as the
+      // executing plan it was.
+      plan.lifecycle = apply_plan_event(plan.lifecycle, PlanEvent::DISPATCH, inputs)
+                           .value_or(plan.lifecycle);
+    }
     if (step.state != StepLifecycle::STALE) {
       continue;
     }
@@ -240,14 +341,15 @@ PlanMutationResult ConvergenceGovernor::revalidate_plan(const ConvergencePlanId&
   }
   plan.owner_publisher = authority.publisher;
   plan.owner_boot = authority.worker_boot;
-  if (!advance_authority(state, plan)) {
-    return rejection(Outcome::GENERATION_EXHAUSTED, ConditionCode::GENERATION_EXHAUSTED,
-                     "authority");
-  }
   refresh_ready_steps(state, plan);
   (void)touch_plan(state, plan, ChangeReason::REVALIDATE, ConditionCode::NONE, TransitionStepId{});
   reindex_plan(state, plan);
-  PlanMutationResult result = make_result(state, Outcome::PLAN_REVALIDATED, plan);
+  complete_if_finished(state, plan);
+  PlanMutationResult result = make_result(state,
+                                          plan.lifecycle == PlanLifecycle::COMPLETED
+                                              ? Outcome::PLAN_COMPLETED
+                                              : Outcome::PLAN_REVALIDATED,
+                                          plan);
   record_attempt(state, authority, payload, result);
   return result;
 }
@@ -275,6 +377,10 @@ PlanMutationResult ConvergenceGovernor::pause_plan(const ConvergencePlanId& plan
   PlanMutationResult replay;
   if (attempt_gate(state, authority, payload, replay)) {
     return replay;
+  }
+  PlanMutationResult moved;
+  if (expected_plan_moved(plan, authority, moved)) {
+    return moved;
   }
   const std::optional<PlanLifecycle> next =
       apply_plan_event(plan.lifecycle, PlanEvent::PAUSE, PlanTransitionInputs{});
@@ -317,6 +423,10 @@ PlanMutationResult ConvergenceGovernor::revoke_plan(const ConvergencePlanId& pla
     PlanMutationResult result = make_result(state, Outcome::IDEMPOTENT, plan);
     record_attempt(state, authority, payload, result);
     return result;
+  }
+  PlanMutationResult moved;
+  if (expected_plan_moved(plan, authority, moved)) {
+    return moved;
   }
   const std::optional<PlanLifecycle> next =
       apply_plan_event(plan.lifecycle, PlanEvent::REVOKE, PlanTransitionInputs{});
@@ -366,6 +476,10 @@ PlanMutationResult ConvergenceGovernor::retire_plan(const ConvergencePlanId& pla
     record_attempt(state, authority, payload, result);
     return result;
   }
+  PlanMutationResult moved;
+  if (expected_plan_moved(plan, authority, moved)) {
+    return moved;
+  }
   const std::optional<PlanLifecycle> next =
       apply_plan_event(plan.lifecycle, PlanEvent::RETIRE, PlanTransitionInputs{});
   if (!next.has_value()) {
@@ -378,7 +492,16 @@ PlanMutationResult ConvergenceGovernor::retire_plan(const ConvergencePlanId& pla
     if (step.state == StepLifecycle::RETIRED) {
       continue;
     }
-    const std::optional<StepLifecycle> retired = apply_step_event(step.state, StepEvent::RETIRE);
+    std::optional<StepLifecycle> retired = apply_step_event(step.state, StepEvent::RETIRE);
+    if (!retired.has_value() && step.state != StepLifecycle::DISPATCHED) {
+      // An open step that is not in flight is closed first, so that a retired plan
+      // shows no step as ready, pending or waiting for a decision.
+      const std::optional<StepLifecycle> closed =
+          apply_step_event(step.state, StepEvent::MARK_STALE);
+      if (closed.has_value()) {
+        retired = apply_step_event(*closed, StepEvent::RETIRE);
+      }
+    }
     if (retired.has_value()) {
       step.state = *retired;
       step.last_change = ChangeReason::RETIRE;
@@ -428,18 +551,22 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
     return rejection(Outcome::LIFECYCLE_VIOLATION, ConditionCode::PLAN_TERMINAL,
                      to_string(plan.lifecycle));
   }
+  PlanMutationResult moved;
+  if (expected_plan_moved(plan, authority, moved)) {
+    return moved;
+  }
 
-  const auto unsafe = [&state, &plan](ConditionCode code, std::string subject,
-                                     std::uint64_t observed = 0, std::uint64_t expected = 0) {
-    plan.rollback_required = true;
+  // Every refusal below comes before the first change, so a refused rollback
+  // leaves the forward plan exactly as it was.
+  const auto unsafe = [&state](ConditionCode code, std::string subject,
+                               std::uint64_t observed = 0, std::uint64_t expected = 0) {
     ++state.stats.rollbacks_rejected;
     return rejection(Outcome::UNSAFE_ROLLBACK, code, subject, observed, expected);
   };
 
   const std::set<StepKind> applied = applied_mutations(plan);
   for (const TransitionStep& step : plan.steps) {
-    if (step.state == StepLifecycle::COMPLETED &&
-        step.spec.reversibility == Reversibility::IRREVERSIBLE) {
+    if (may_be_applied(step) && step.spec.reversibility == Reversibility::IRREVERSIBLE) {
       return unsafe(ConditionCode::ROLLBACK_IRREVERSIBLE, step.spec.key().render());
     }
   }
@@ -453,8 +580,6 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
                   observed->generation.value(), plan.key.target_generation.value());
   }
 
-  // The plan budget is consulted before anything is mutated, so a rejected
-  // rollback leaves the forward plan exactly as it was.
   if (state.plans.size() >= state.options.limits.max_plans) {
     return rejection(Outcome::RESOURCE_LIMIT, ConditionCode::PLAN_LIMIT, "plans",
                      static_cast<std::uint64_t>(state.plans.size()),
@@ -478,51 +603,70 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
     return unsafe(ConditionCode::ROLLBACK_TARGET_UNAUTHORIZED, plan.key.route.to_text());
   }
 
-  // Move the forward plan into ROLLING_BACK first: this fences every in-flight
-  // step of the forward transition before any compensating work is authorized.
+  std::optional<PlanLifecycle> rolling = plan.lifecycle;
   if (plan.lifecycle != PlanLifecycle::ROLLBACK_REQUIRED) {
-    const std::optional<PlanLifecycle> required =
-        apply_plan_event(plan.lifecycle, PlanEvent::REQUIRE_ROLLBACK, PlanTransitionInputs{});
-    if (!required.has_value()) {
-      return rejection(Outcome::LIFECYCLE_VIOLATION, ConditionCode::LIFECYCLE_DENIED,
-                       to_string(plan.lifecycle));
-    }
-    plan.lifecycle = *required;
+    rolling = apply_plan_event(plan.lifecycle, PlanEvent::REQUIRE_ROLLBACK, PlanTransitionInputs{});
   }
-  plan.rollback_required = true;
-  if (advance_convergence(state)) {
-    plan.watermark = state.convergence;
+  if (rolling.has_value()) {
+    rolling = apply_plan_event(*rolling, PlanEvent::BEGIN_ROLLBACK, PlanTransitionInputs{});
   }
-  stale_in_flight_steps(state, plan);
-  const std::optional<PlanLifecycle> rolling =
-      apply_plan_event(plan.lifecycle, PlanEvent::BEGIN_ROLLBACK, PlanTransitionInputs{});
   if (!rolling.has_value()) {
     return rejection(Outcome::LIFECYCLE_VIOLATION, ConditionCode::LIFECYCLE_DENIED,
                      to_string(plan.lifecycle));
   }
-  plan.lifecycle = *rolling;
-  ++state.stats.rollbacks_started;
+  // Moves the forward plan into ROLLING_BACK: this fences every in-flight step of
+  // the forward transition before any compensating work is authorized.
+  const auto start_rolling_back = [&state, &plan, &rolling] {
+    plan.lifecycle = *rolling;
+    plan.rollback_required = true;
+    if (advance_convergence(state)) {
+      plan.watermark = state.convergence;
+    }
+    stale_in_flight_steps(state, plan);
+    ++state.stats.rollbacks_started;
+  };
 
-  // Nothing was applied externally: the rollback is already complete.
   if (observed->generation.value() == plan.key.source_generation.value()) {
+    // The source is the observed state, so no compensating plan leads back to it.
+    // Preparation alone is released implicitly; anything else must be undone by
+    // forward replanning from what was applied.
+    if (applied.size() > applied.count(StepKind::PREPARE_NEW_STATE)) {
+      return unsafe(ConditionCode::TARGET_ROUTE_STALE, plan.key.route.to_text(),
+                    observed->generation.value(), plan.key.target_generation.value());
+    }
+    // Nothing was applied externally: the rollback is already complete.
+    start_rolling_back();
     plan.rollback_required = false;
     const std::optional<PlanLifecycle> done = apply_plan_event(
         plan.lifecycle, PlanEvent::ROLLBACK_COMPLETED, PlanTransitionInputs{});
     if (done.has_value()) {
       plan.lifecycle = *done;
       plan.supersession_reason = ChangeReason::ROLLBACK_COMPLETED;
+      plan.currentness.add(CurrentnessCause::SUPERSEDED_BY_SUCCESSOR);
     }
     (void)touch_plan(state, plan, ChangeReason::ROLLBACK_COMPLETED, ConditionCode::NONE,
                      TransitionStepId{});
     reindex_plan(state, plan);
-    return make_result(state, Outcome::ROLLBACK_COMPLETED, plan);
+    PlanMutationResult result = make_result(state, Outcome::ROLLBACK_COMPLETED, plan);
+    record_attempt(state, authority, payload, result);
+    return result;
+  }
+
+  // The compensating plan is bound to the policy of the forward plan.  Once a newer
+  // generation replaced it, none of its steps could ever be dispatched.
+  const auto policy = state.policies.find(plan.policy.id);
+  if (policy == state.policies.end() ||
+      !(policy->second.generation == plan.key.policy_generation)) {
+    return unsafe(ConditionCode::POLICY_GENERATION_STALE, plan.policy.id.to_text(),
+                  policy == state.policies.end() ? 0 : policy->second.generation.value(),
+                  plan.key.policy_generation.value());
   }
 
   std::string reason;
   const std::optional<std::vector<StepSpec>> generated = generate_steps(
       *observed, plan.source, plan.policy, state.options.limits, reason);
   if (!generated.has_value()) {
-    return rejection(Outcome::UNSAFE_ROLLBACK, ConditionCode::GRAPH_INVALID, reason);
+    return unsafe(ConditionCode::GRAPH_INVALID, reason);
   }
   std::vector<StepSpec> steps = prune_rollback_steps(*generated, applied);
   GraphValidation conformance =
@@ -531,14 +675,18 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
     steps = *generated;
     conformance = validate_policy_conformance(steps, plan.policy, state.options.limits);
     if (!conformance.ok) {
-      return rejection(Outcome::UNSAFE_ROLLBACK, ConditionCode::GRAPH_INVALID,
-                       "rollback graph");
+      return unsafe(ConditionCode::GRAPH_INVALID, "rollback graph");
     }
+  }
+  if (steps.size() > state.options.limits.max_steps_per_plan) {
+    return rejection(Outcome::RESOURCE_LIMIT, ConditionCode::STEP_LIMIT, "steps",
+                     static_cast<std::uint64_t>(steps.size()),
+                     state.options.limits.max_steps_per_plan);
   }
 
   const std::optional<std::vector<std::vector<std::size_t>>> layers = canonical_layers(steps);
   if (!layers.has_value()) {
-    return rejection(Outcome::UNSAFE_ROLLBACK, ConditionCode::DEPENDENCY_CYCLE, "rollback graph");
+    return unsafe(ConditionCode::DEPENDENCY_CYCLE, "rollback graph");
   }
 
   PlanKey key;
@@ -547,11 +695,16 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
   key.target_generation = plan.source.generation;
   key.policy_generation = plan.policy.generation;
   if (!key.is_well_formed()) {
-    return rejection(Outcome::UNSAFE_ROLLBACK, ConditionCode::MALFORMED_PAYLOAD, "rollback key");
+    return unsafe(ConditionCode::MALFORMED_PAYLOAD, "rollback key");
   }
   const Digest structure =
       plan_structure_digest(key, *observed, plan.source, plan.policy, PlanMode::GENERATED, steps);
   const ConvergencePlanId rollback_id = derive_plan_id(key, structure);
+  if (state.plans.find(rollback_id) != state.plans.end()) {
+    // The same compensation already ran, or runs, for another forward plan.
+    return rejection(Outcome::DUPLICATE_PLAN, ConditionCode::PLAN_ALREADY_EXISTS,
+                     rollback_id.to_text());
+  }
 
   ConvergencePlan rollback;
   rollback.id = rollback_id;
@@ -568,7 +721,6 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
   rollback.owner_publisher = authority.publisher;
   rollback.owner_boot = authority.worker_boot;
   rollback.authority_generation = state.authority_generation;
-  rollback.watermark = state.convergence;
   rollback.predecessor = plan.id;
   rollback.is_rollback = true;
 
@@ -610,6 +762,9 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
   }
   rollback.lifecycle = *validating;
   refresh_ready_steps(state, rollback);
+
+  start_rolling_back();
+  rollback.watermark = state.convergence;
   rollback.digest = plan_content_digest(rollback);
 
   const auto insert = state.plans.emplace(rollback_id, std::move(rollback));
@@ -637,6 +792,15 @@ PlanMutationResult ConvergenceGovernor::begin_rollback(const ConvergencePlanId& 
 }
 
 // --- upstream notices -------------------------------------------------------
+
+bool ConvergenceGovernor::may_publish_upstream(const RouteId& route,
+                                               const AuthorityContext& authority) const {
+  GovernorState& state = *impl_->state;
+  const std::shared_lock<std::shared_mutex> lock(state.mutex);
+  Condition condition;
+  return authorize(state, authority, Capability::PUBLISH_UPSTREAM, route, ConvergencePlanId{},
+                   condition);
+}
 
 NoticeResult ConvergenceGovernor::note_route_change(const RouteChangeNotice& notice,
                                                     const AuthorityContext& authority) {
@@ -675,6 +839,7 @@ NoticeResult ConvergenceGovernor::note_route_change(const RouteChangeNotice& not
     return result;
   }
   const std::vector<ConvergencePlanId> affected = route_entry->second;
+  const std::uint64_t staled = state.stats.steps_staled;
   for (const ConvergencePlanId& id : affected) {
     const auto entry = state.plans.find(id);
     if (entry == state.plans.end()) {
@@ -685,28 +850,20 @@ NoticeResult ConvergenceGovernor::note_route_change(const RouteChangeNotice& not
     if (is_terminal_lifecycle(plan.lifecycle)) {
       continue;
     }
-    if (observed->generation.value() > plan.key.target_generation.value()) {
+    // A rollback targets an older generation on purpose: what it must still observe
+    // is the generation it compensates.
+    const RouteGeneration expected = expected_observation(plan);
+    if (observed->generation.value() > expected.value()) {
       supersede_entry(state, plan.id, ChangeReason::SUPERSEDE, ConvergencePlanId{});
       ++result.plans_superseded;
       continue;
     }
-    if (!(observed->generation == plan.key.target_generation)) {
+    if (!(observed->generation == expected)) {
       continue;
     }
-    ConditionList conditions(state.options.limits.max_explanation_entries);
-    if (!recompute_currentness(state, plan, conditions)) {
-      invalidate_plan(state, plan, CurrentnessCause::REVALIDATION_REQUIRED,
-                      ChangeReason::INVALIDATE);
-      ++result.plans_invalidated;
-      for (const Condition& item : conditions.entries()) {
-        result.conditions.add(item);
-      }
-      continue;
-    }
-    (void)touch_plan(state, plan, ChangeReason::REVALIDATE, ConditionCode::NONE,
-                     TransitionStepId{});
-    reindex_plan(state, plan);
+    reobserve_plan(state, plan, result);
   }
+  result.steps_staled = static_cast<std::uint32_t>(state.stats.steps_staled - staled);
 
   result.epoch = state.epoch;
   result.convergence_generation = state.convergence;
@@ -753,6 +910,7 @@ NoticeResult ConvergenceGovernor::note_path_change(const PathChangeNotice& notic
     return result;
   }
   const std::vector<ConvergencePlanId> affected = path_entry->second;
+  const std::uint64_t staled = state.stats.steps_staled;
   for (const ConvergencePlanId& id : affected) {
     const auto entry = state.plans.find(id);
     if (entry == state.plans.end()) {
@@ -763,20 +921,9 @@ NoticeResult ConvergenceGovernor::note_path_change(const PathChangeNotice& notic
     if (is_terminal_lifecycle(plan.lifecycle)) {
       continue;
     }
-    ConditionList conditions(state.options.limits.max_explanation_entries);
-    if (!recompute_currentness(state, plan, conditions)) {
-      invalidate_plan(state, plan, CurrentnessCause::REVALIDATION_REQUIRED,
-                      ChangeReason::INVALIDATE);
-      ++result.plans_invalidated;
-      for (const Condition& item : conditions.entries()) {
-        result.conditions.add(item);
-      }
-      continue;
-    }
-    (void)touch_plan(state, plan, ChangeReason::REVALIDATE, ConditionCode::NONE,
-                     TransitionStepId{});
-    reindex_plan(state, plan);
+    reobserve_plan(state, plan, result);
   }
+  result.steps_staled = static_cast<std::uint32_t>(state.stats.steps_staled - staled);
 
   result.epoch = state.epoch;
   result.convergence_generation = state.convergence;
@@ -803,13 +950,16 @@ NoticeResult ConvergenceGovernor::note_epoch_change(const EpochChangeNotice& not
     result.conditions.add(condition);
     return result;
   }
-  if (notice.current.value() <= state.epoch.value()) {
+  // A notice is an event, never an observation: the epoch moves only to what the
+  // epoch view shows, so a forged or replayed notice moves nothing.
+  const CoordinatorEpoch observed = state.epochs.current_epoch();
+  if (observed.value() <= state.epoch.value()) {
     result.outcome = Outcome::NO_CHANGE;
     result.epoch = state.epoch;
     result.convergence_generation = state.convergence;
     return result;
   }
-  apply_epoch(state, notice.current, ChangeReason::EPOCH_ADVANCE, notice.provenance);
+  advance_epoch(state, observed, notice.provenance, result);
   result.outcome = Outcome::EPOCH_ADVANCED;
   result.epoch = state.epoch;
   result.convergence_generation = state.convergence;
@@ -830,7 +980,7 @@ NoticeResult ConvergenceGovernor::sync_epoch() {
     return result;
   }
   const CoordinatorEpoch previous = state.epoch;
-  apply_epoch(state, observed, ChangeReason::EPOCH_ADVANCE, epoch_provenance(observed));
+  advance_epoch(state, observed, epoch_provenance(observed), result);
   result.outcome = Outcome::EPOCH_ADVANCED;
   result.epoch = state.epoch;
   result.convergence_generation = state.convergence;

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <set>
 #include <string>
+#include <tuple>
 
 #include "governor_state.hpp"
 #include "rc/backend.hpp"
@@ -17,27 +18,27 @@ void apply_epoch_locked(GovernorState& state) {
   }
 }
 
-[[nodiscard]] std::string canonical_request_text(const PlanRequest& request) {
-  std::string out = request.source.render();
-  out += '|';
-  out += request.target.render();
-  out += '|';
-  out += request.policy.render();
-  out += "|mode=";
-  out += to_string(request.mode);
-  out += "|historical=";
-  out += request.accept_historical_source ? "1" : "0";
-  out += "|steps=";
-  out += std::to_string(request.explicit_steps.size());
-  for (const StepSpec& step : request.explicit_steps) {
-    out += '|';
-    out += step.key().render();
-    for (const StepKey& dependency : step.depends_on) {
-      out += '<';
-      out += dependency.render();
+// Digest of the complete plan request: two requests under one attempt identifier
+// are the same request only when every binding, every policy field and every field
+// of every explicit step agree.
+[[nodiscard]] Digest create_payload(const PlanKey& key, const PlanRequest& request) {
+  Encoder encoder;
+  encoder.raw(plan_structure_digest(key, request.source, request.target, request.policy,
+                                    request.mode, request.explicit_steps)
+                  .bytes());
+  encoder.fixed16(request.provenance.bytes());
+  encoder.boolean(request.accept_historical_source);
+  return domain_digest("rc.attempt.create_plan.v1", encoder.bytes());
+}
+
+[[nodiscard]] std::uint32_t steps_in_flight(const ConvergencePlan& plan) {
+  std::uint32_t count = 0;
+  for (const TransitionStep& step : plan.steps) {
+    if (step.state == StepLifecycle::DISPATCHED) {
+      ++count;
     }
   }
-  return out;
+  return count;
 }
 
 [[nodiscard]] bool step_satisfied(const ConvergencePlan& plan, const StepKey& key) {
@@ -66,7 +67,8 @@ void apply_epoch_locked(GovernorState& state) {
 
 [[nodiscard]] bool mandatory_steps_complete(const ConvergencePlan& plan) {
   for (const TransitionStep& step : plan.steps) {
-    if (step.spec.mandatory && !step.is_satisfied()) {
+    // FINALIZE is the commit of convergence, so it is never optional.
+    if ((step.spec.mandatory || step.spec.kind == StepKind::FINALIZE) && !step.is_satisfied()) {
       return false;
     }
   }
@@ -105,14 +107,12 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
 }
 
 // Performs the completion commit.  The caller holds the exclusive lock, has
-// resolved the plan and has authorized the authority claim.
+// resolved the plan, has authorized the authority claim and has digested the
+// request as `payload`.
 [[nodiscard]] PlanMutationResult apply_completion(GovernorState& state, ConvergencePlan& plan,
                                                   const CompletionEvidence& evidence,
-                                                  const AuthorityContext& authority) {
-  const std::string payload_text =
-      evidence.id.to_text() + ':' + authority.attempt.to_text() + ':' +
-      std::string(to_string(evidence.outcome));
-  const Digest payload = request_digest("rc.attempt.complete.v1", plan.key, payload_text);
+                                                  const AuthorityContext& authority,
+                                                  const Digest& payload) {
   PlanMutationResult replay;
   switch (check_attempt(state, authority, payload, replay)) {
     case AttemptCheck::REPLAY:
@@ -151,6 +151,18 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
                      step->spec.key().render(), evidence.step_generation.value(),
                      step->generation.value());
   }
+  if (authority.expected_step_generation.has_value() &&
+      !(*authority.expected_step_generation == step->generation)) {
+    ++state.stats.stale_completions_rejected;
+    return rejection(Outcome::STALE_STEP, ConditionCode::STEP_GENERATION_MISMATCH,
+                     step->spec.key().render(), step->generation.value(),
+                     authority.expected_step_generation->value());
+  }
+  PlanMutationResult moved;
+  if (expected_plan_moved(plan, authority, moved)) {
+    ++state.stats.stale_completions_rejected;
+    return moved;
+  }
   if (!(evidence.epoch == state.epoch)) {
     ++state.stats.stale_completions_rejected;
     return rejection(Outcome::STALE_EPOCH, ConditionCode::AUTHORITY_EPOCH_STALE, "epoch",
@@ -161,6 +173,13 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
     ++state.stats.stale_completions_rejected;
     return rejection(Outcome::STALE_WORKER, ConditionCode::WORKER_FENCED,
                      evidence.worker_boot.to_text());
+  }
+  // Only the worker that dispatched the step may present its evidence.
+  if (!(authority.worker_boot == evidence.worker_boot) ||
+      !(authority.publisher == evidence.publisher)) {
+    ++state.stats.stale_completions_rejected;
+    return rejection(Outcome::STALE_WORKER, ConditionCode::WORKER_FENCED,
+                     authority.worker_boot.to_text());
   }
   if (!worker_live_locked(state, evidence.publisher, evidence.worker_boot)) {
     ++state.stats.stale_completions_rejected;
@@ -178,6 +197,33 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
     ++state.stats.stale_completions_rejected;
     return rejection(Outcome::STALE_STEP, ConditionCode::EVIDENCE_GENERATION_MISMATCH,
                      evidence.attempt.to_text());
+  }
+
+  // A step that establishes or verifies the target path must still be executing
+  // against a currently authorized path.  A step that removes old state is not
+  // gated on the old state's authority: removing a path that has lost its
+  // authority is exactly what a convergence plan is for.
+  const bool requires_path_authority =
+      !step->spec.path.is_nil() &&
+      (is_make_step(step->spec.kind) || step->spec.kind == StepKind::VALIDATE_TARGET);
+  // A success that states what the backend observed must state the generations the
+  // step was planned against.
+  if (is_backend_success(evidence.outcome)) {
+    if (!evidence.applied_route_generation.is_zero() && !step->spec.route_generation.is_zero() &&
+        !(evidence.applied_route_generation == step->spec.route_generation)) {
+      ++state.stats.stale_completions_rejected;
+      return rejection(Outcome::STALE_ROUTE, ConditionCode::EVIDENCE_GENERATION_MISMATCH,
+                       step->spec.key().render(), evidence.applied_route_generation.value(),
+                       step->spec.route_generation.value());
+    }
+    if (requires_path_authority && !evidence.observed_path_authority_generation.is_zero() &&
+        !(evidence.observed_path_authority_generation == step->spec.path_authority_generation)) {
+      ++state.stats.stale_completions_rejected;
+      return rejection(Outcome::STALE_PATH_AUTHORITY, ConditionCode::EVIDENCE_GENERATION_MISMATCH,
+                       step->spec.key().render(),
+                       evidence.observed_path_authority_generation.value(),
+                       step->spec.path_authority_generation.value());
+    }
   }
 
   ConditionList currentness_conditions(state.options.limits.max_explanation_entries);
@@ -201,13 +247,6 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
                      plan.key.route.to_text(),
                      observed.has_value() ? observed->generation.value() : 0, expected.value());
   }
-  // A step that establishes or verifies the target path must still be executing
-  // against a currently authorized path.  A step that removes old state is not
-  // gated on the old state's authority: removing a path that has lost its
-  // authority is exactly what a convergence plan is for.
-  const bool requires_path_authority =
-      !step->spec.path.is_nil() &&
-      (is_make_step(step->spec.kind) || step->spec.kind == StepKind::VALIDATE_TARGET);
   if (requires_path_authority) {
     const std::optional<PathLegality> legality = state.paths.observe_path(step->spec.path);
     if (!legality.has_value() || !(legality->generation == step->spec.path_authority_generation) ||
@@ -292,8 +331,13 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
       if (!rearmed) {
         PlanTransitionInputs inputs;
         inputs.rollback_required = !retryable;
-        const std::optional<PlanLifecycle> transition =
+        std::optional<PlanLifecycle> transition =
             apply_plan_event(plan.lifecycle, PlanEvent::STEP_FAILED, inputs);
+        if (!transition.has_value() && !retryable) {
+          // The step was in flight when the plan was paused.  Resuming must not
+          // lose the failure, so the paused plan requires its rollback as well.
+          transition = apply_plan_event(plan.lifecycle, PlanEvent::REQUIRE_ROLLBACK, inputs);
+        }
         if (transition.has_value()) {
           plan.lifecycle = *transition;
           if (plan.lifecycle == PlanLifecycle::ROLLBACK_REQUIRED) {
@@ -329,36 +373,8 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
   }
   reindex_plan(state, plan);
 
-  if (plan.lifecycle == PlanLifecycle::EXECUTING && mandatory_steps_complete(plan) &&
-      !plan_has_blocking_step(plan)) {
-    for (TransitionStep& candidate : plan.steps) {
-      if (!candidate.is_satisfied()) {
-        const std::optional<StepLifecycle> skipped =
-            apply_step_event(candidate.state, StepEvent::SKIP);
-        if (skipped.has_value()) {
-          candidate.state = *skipped;
-          candidate.last_change = ChangeReason::COMPLETE_STEP;
-        }
-      }
-    }
-    PlanTransitionInputs inputs;
-    inputs.mandatory_steps_terminal = true;
-    inputs.target_current = true;
-    inputs.dependency_current = true;
-    inputs.policy_current = true;
-    const std::optional<PlanLifecycle> completed =
-        apply_plan_event(plan.lifecycle, PlanEvent::ALL_STEPS_TERMINAL, inputs);
-    if (completed.has_value()) {
-      plan.lifecycle = *completed;
-      ++state.stats.plans_completed;
-      complete_lineage(state, plan);
-    }
-    // Step skips and the terminal lifecycle are semantic content, so the plan
-    // digest and generation are recomputed after them.  A completion whose
-    // digest did not describe the completed plan could not be recovered from a
-    // durable store.
-    (void)touch_plan(state, plan, ChangeReason::COMPLETE_STEP, ConditionCode::NONE,
-                     TransitionStepId{});
+  if (plan.lifecycle == PlanLifecycle::EXECUTING) {
+    complete_if_finished(state, plan);
   }
 
   PlanMutationResult result =
@@ -373,6 +389,64 @@ void complete_lineage(GovernorState& state, ConvergencePlan& plan) {
 }
 
 }  // namespace
+
+void complete_if_finished(GovernorState& state, ConvergencePlan& plan) {
+  if (!mandatory_steps_complete(plan) || plan_has_blocking_step(plan)) {
+    return;
+  }
+  // The last step of a resumed plan may have finished while the plan was paused:
+  // READY reaches COMPLETED through EXECUTING like every other plan.
+  const std::optional<PlanLifecycle> executing =
+      plan.lifecycle == PlanLifecycle::EXECUTING
+          ? plan.lifecycle
+          : apply_plan_event(plan.lifecycle, PlanEvent::DISPATCH, PlanTransitionInputs{});
+  if (!executing.has_value()) {
+    return;
+  }
+  PlanTransitionInputs inputs;
+  inputs.mandatory_steps_terminal = true;
+  const std::optional<PlanLifecycle> completed =
+      apply_plan_event(*executing, PlanEvent::ALL_STEPS_TERMINAL, inputs);
+  if (!completed.has_value()) {
+    return;
+  }
+  for (TransitionStep& candidate : plan.steps) {
+    if (!candidate.is_satisfied()) {
+      const std::optional<StepLifecycle> skipped =
+          apply_step_event(candidate.state, StepEvent::SKIP);
+      if (skipped.has_value()) {
+        candidate.state = *skipped;
+        candidate.last_change = ChangeReason::COMPLETE_STEP;
+      }
+    }
+  }
+  plan.lifecycle = *completed;
+  ++state.stats.plans_completed;
+  complete_lineage(state, plan);
+  // Step skips and the terminal lifecycle are semantic content, so the plan
+  // digest and generation are recomputed after them.  A completion whose
+  // digest did not describe the completed plan could not be recovered from a
+  // durable store.
+  (void)touch_plan(state, plan, ChangeReason::COMPLETE_STEP, ConditionCode::NONE,
+                   TransitionStepId{});
+  reindex_plan(state, plan);
+}
+
+bool already_invalidated(const ConvergencePlan& plan, const Currentness& before) {
+  return plan.currentness == before && steps_in_flight(plan) == 0 &&
+         !plan_lifecycle_allows(plan.lifecycle, PlanEvent::INVALIDATE);
+}
+
+bool expected_plan_moved(const ConvergencePlan& plan, const AuthorityContext& authority,
+                         PlanMutationResult& refused) {
+  if (!authority.expected_plan_generation.has_value() ||
+      *authority.expected_plan_generation == plan.generation) {
+    return false;
+  }
+  refused = rejection(Outcome::STALE_PLAN, ConditionCode::PLAN_GENERATION_MISMATCH, "plan",
+                      plan.generation.value(), authority.expected_plan_generation->value());
+  return true;
+}
 
 // --- convergence policy registry -------------------------------------------
 
@@ -485,12 +559,18 @@ PlanMutationResult ConvergenceGovernor::register_worker(const PublisherRegistrat
                                          registration.worker_boot.to_text() +
                                          std::to_string(registration.capabilities) +
                                          registration.scope.render());
+  const auto existing = state.workers.find(registration.publisher);
   PlanMutationResult replay;
   if (attempt_gate(state, authority, payload, replay)) {
+    // A reconnecting worker may repeat its registration: an accepted answer means
+    // that the boot is live again.
+    if (replay.accepted() && existing != state.workers.end() &&
+        existing->second.registration.worker_boot == registration.worker_boot) {
+      existing->second.live = true;
+    }
     return replay;
   }
 
-  const auto existing = state.workers.find(registration.publisher);
   if (existing != state.workers.end()) {
     if (existing->second.registration.worker_boot == registration.worker_boot) {
       if (!(existing->second.registration.scope == registration.scope) ||
@@ -501,13 +581,22 @@ PlanMutationResult ConvergenceGovernor::register_worker(const PublisherRegistrat
       // Re-registration revives a session-loss fence; a permanent fence was
       // already refused above.
       existing->second.live = true;
-      return PlanMutationResult{Outcome::IDEMPOTENT};
+      PlanMutationResult result{Outcome::IDEMPOTENT};
+      record_attempt(state, authority, payload, result);
+      return result;
     }
     fence_boot(state, existing->second.registration.worker_boot, ChangeReason::WORKER_FENCE);
   } else if (state.workers.size() >= state.options.limits.max_workers) {
-    return rejection(Outcome::RESOURCE_LIMIT, ConditionCode::WORKER_LIMIT, "workers",
-                     static_cast<std::uint64_t>(state.workers.size()),
-                     state.options.limits.max_workers);
+    // A worker that is gone holds no authority and no work in flight, so it does
+    // not keep a new one out.
+    const auto gone = std::find_if(state.workers.begin(), state.workers.end(),
+                                   [](const auto& entry) { return !entry.second.live; });
+    if (gone == state.workers.end()) {
+      return rejection(Outcome::RESOURCE_LIMIT, ConditionCode::WORKER_LIMIT, "workers",
+                       static_cast<std::uint64_t>(state.workers.size()),
+                       state.options.limits.max_workers);
+    }
+    state.workers.erase(gone);
   }
 
   WorkerRecord record;
@@ -617,10 +706,12 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
     return rejection(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_PAYLOAD, "plan request");
   }
 
-  const std::string request_text = canonical_request_text(request);
-  const Digest payload = domain_digest(
-      "rc.attempt.create_plan.v1",
-      std::vector<std::uint8_t>(request_text.begin(), request_text.end()));
+  PlanKey key;
+  key.route = request.target.route;
+  key.source_generation = request.source.generation;
+  key.target_generation = request.target.generation;
+  key.policy_generation = request.policy.generation;
+  const Digest payload = create_payload(key, request);
   PlanMutationResult replay;
   switch (check_attempt(state, authority, payload, replay)) {
     case AttemptCheck::REPLAY:
@@ -631,6 +722,11 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
                        authority.attempt.to_text());
     case AttemptCheck::FRESH:
       break;
+  }
+
+  if (!(request.epoch == state.epoch)) {
+    return rejection(Outcome::STALE_EPOCH, ConditionCode::AUTHORITY_EPOCH_STALE, "plan request",
+                     request.epoch.value(), state.epoch.value());
   }
 
   const auto policy_entry = state.policies.find(request.policy.id);
@@ -685,6 +781,10 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
     return rejection(Outcome::STALE_ROUTE, ConditionCode::TARGET_ROUTE_STALE,
                      request.target.route.to_text(), 0, 1);
   }
+  if (!(observed->path == request.target.path)) {
+    return rejection(Outcome::STALE_ROUTE, ConditionCode::TARGET_ROUTE_STALE,
+                     request.target.path.to_text());
+  }
   const std::optional<PathLegality> legality = state.paths.observe_path(request.target.path);
   if (!legality.has_value()) {
     return rejection(Outcome::STALE_PATH_AUTHORITY, ConditionCode::PATH_AUTHORITY_UNKNOWN,
@@ -699,18 +799,27 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
     return rejection(Outcome::STALE_PATH_AUTHORITY, ConditionCode::PATH_AUTHORITY_UNAUTHORIZED,
                      request.target.path.to_text());
   }
-  if (!(observed->multipath_generation == request.target.multipath_generation) ||
+  if (!(observed->multipath_set == request.target.multipath_set) ||
+      !(observed->multipath_generation == request.target.multipath_generation) ||
+      !(observed->ecmp_group == request.target.ecmp_group) ||
       !(observed->ecmp_generation == request.target.ecmp_generation) ||
       !(observed->assignment_generation == request.target.assignment_generation) ||
+      !(observed->weighted_set == request.target.weighted_set) ||
       !(observed->weight_policy_generation == request.target.weight_policy_generation)) {
     return rejection(Outcome::STALE_DEPENDENCY, ConditionCode::ECMP_GENERATION_STALE,
                      request.target.route.to_text());
   }
 
-  if (state.plans.size() >= state.options.limits.max_plans) {
+  // A replay of a plan that is already held creates nothing, so a full plan table
+  // does not refuse it.
+  const bool plans_full = state.plans.size() >= state.options.limits.max_plans;
+  const auto no_room = [&state] {
     return rejection(Outcome::RESOURCE_LIMIT, ConditionCode::PLAN_LIMIT, "plans",
                      static_cast<std::uint64_t>(state.plans.size()),
                      state.options.limits.max_plans);
+  };
+  if (plans_full && state.by_key.find(key) == state.by_key.end()) {
+    return no_room();
   }
 
   std::vector<StepSpec> steps;
@@ -742,6 +851,18 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
     return result;
   }
 
+  // The plan holds its steps in canonical order: the order in which a caller listed
+  // them is not part of its state or of its digest.
+  if (const std::optional<std::vector<std::size_t>> order = canonical_topological_order(steps);
+      order.has_value()) {
+    std::vector<StepSpec> ordered;
+    ordered.reserve(steps.size());
+    for (const std::size_t index : *order) {
+      ordered.push_back(std::move(steps[index]));
+    }
+    steps = std::move(ordered);
+  }
+
   const std::optional<std::vector<std::vector<std::size_t>>> layers = canonical_layers(steps);
   if (!layers.has_value()) {
     return rejection(Outcome::GRAPH_INVALID, ConditionCode::DEPENDENCY_CYCLE, "steps");
@@ -755,11 +876,6 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
     }
   }
 
-  PlanKey key;
-  key.route = request.target.route;
-  key.source_generation = request.source.generation;
-  key.target_generation = request.target.generation;
-  key.policy_generation = request.policy.generation;
   if (!key.is_well_formed()) {
     return rejection(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_PAYLOAD, "plan key");
   }
@@ -768,33 +884,56 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
                                                  request.policy, request.mode, steps);
   const ConvergencePlanId plan_id = derive_plan_id(key, structure);
 
+  // The identity is the content: a plan that is already held is answered as it is,
+  // also when a later plan replaced it under the same key.
+  if (const auto held = state.plans.find(plan_id); held != state.plans.end()) {
+    PlanMutationResult result = make_result(state, Outcome::IDEMPOTENT, held->second);
+    record_attempt(state, authority, payload, result);
+    return result;
+  }
+  if (plans_full) {
+    return no_room();
+  }
+
   ConvergencePlanId predecessor;
+  bool replaces_key = false;
   const auto existing_by_key = state.by_key.find(key);
   if (existing_by_key != state.by_key.end()) {
     const auto existing_plan = state.plans.find(existing_by_key->second);
     if (existing_plan != state.plans.end()) {
-      if (existing_plan->second.id == plan_id) {
-        PlanMutationResult result = make_result(state, Outcome::IDEMPOTENT, existing_plan->second);
-        record_attempt(state, authority, payload, result);
-        return result;
-      }
       predecessor = existing_plan->second.id;
+      replaces_key = true;
+      // A running compensation of the replaced plan ends with it: two plans never
+      // move one route in opposite directions.
+      const ConvergencePlanId compensation = existing_plan->second.rollback_plan;
       supersede_entry(state, predecessor, ChangeReason::SUPERSEDE, plan_id);
-      if (state.plans.find(predecessor) != state.plans.end()) {
-        state.plans[predecessor].successor = plan_id;
+      if (!compensation.is_nil()) {
+        supersede_entry(state, compensation, ChangeReason::SUPERSEDE, plan_id);
       }
     }
   } else {
     const auto route_entry = state.by_route.find(key.route);
     if (route_entry != state.by_route.end()) {
-      for (auto iterator = route_entry->second.rbegin(); iterator != route_entry->second.rend();
-           ++iterator) {
-        const auto candidate = state.plans.find(*iterator);
+      // The predecessor is the newest plan that has no successor yet.  Identities
+      // are digests, so their order says nothing about age.
+      const auto age = [](const ConvergencePlan& candidate) {
+        return std::make_tuple(candidate.successor.is_nil(),
+                               candidate.key.target_generation.value(),
+                               candidate.key.source_generation.value(),
+                               candidate.key.policy_generation.value());
+      };
+      const ConvergencePlan* newest = nullptr;
+      for (const ConvergencePlanId& id : route_entry->second) {
+        const auto candidate = state.plans.find(id);
         if (candidate == state.plans.end() || is_absolutely_terminal(candidate->second.lifecycle)) {
           continue;
         }
-        predecessor = candidate->second.id;
-        break;
+        if (newest == nullptr || age(candidate->second) > age(*newest)) {
+          newest = &candidate->second;
+        }
+      }
+      if (newest != nullptr) {
+        predecessor = newest->id;
       }
     }
   }
@@ -864,7 +1003,8 @@ PlanMutationResult ConvergenceGovernor::create_plan(const PlanRequest& request,
   if (!stored.predecessor.is_nil()) {
     const auto predecessor_entry = state.plans.find(stored.predecessor);
     if (predecessor_entry != state.plans.end() &&
-        predecessor_entry->second.successor.is_nil()) {
+        (predecessor_entry->second.successor.is_nil() ||
+         (replaces_key && !(predecessor_entry->second.successor == plan_id)))) {
       predecessor_entry->second.successor = plan_id;
       (void)touch_plan(state, predecessor_entry->second, ChangeReason::SUPERSEDE,
                        ConditionCode::NONE, TransitionStepId{});
@@ -906,11 +1046,20 @@ StepDispatch ConvergenceGovernor::dispatch_step(const ConvergencePlanId& plan_id
                                         step_id.to_text() + ':' + authority.attempt.to_text());
   PlanMutationResult replay;
   switch (check_attempt(state, authority, payload, replay)) {
-    case AttemptCheck::REPLAY:
+    case AttemptCheck::REPLAY: {
+      // A worker that lost the answer gets the dispatch it was granted.
       dispatch.outcome = Outcome::IDEMPOTENT;
       dispatch.plan = plan.id;
       dispatch.step = step_id;
+      dispatch.step_generation = replay.step_generation;
+      const TransitionStep* granted = plan.find_step(step_id);
+      if (granted != nullptr && granted->generation == replay.step_generation) {
+        dispatch.watermark = granted->dispatch_watermark;
+        dispatch.epoch = granted->dispatch_epoch;
+        dispatch.spec = granted->spec;
+      }
       return dispatch;
+    }
     case AttemptCheck::CONFLICT:
       dispatch.outcome = Outcome::ATTEMPT_CONFLICT;
       dispatch.conditions.add(
@@ -932,9 +1081,13 @@ StepDispatch ConvergenceGovernor::dispatch_step(const ConvergencePlanId& plan_id
     return dispatch;
   }
 
+  const Currentness recorded = plan.currentness;
   ConditionList currentness_conditions(state.options.limits.max_explanation_entries);
   if (!recompute_currentness(state, plan, currentness_conditions)) {
-    invalidate_plan(state, plan, CurrentnessCause::REVALIDATION_REQUIRED, ChangeReason::INVALIDATE);
+    if (!already_invalidated(plan, recorded)) {
+      invalidate_plan(state, plan, CurrentnessCause::REVALIDATION_REQUIRED,
+                      ChangeReason::INVALIDATE);
+    }
     dispatch.outcome = Outcome::REVALIDATION_REQUIRED;
     for (const Condition& item : currentness_conditions.entries()) {
       dispatch.conditions.add(item);
@@ -944,6 +1097,10 @@ StepDispatch ConvergenceGovernor::dispatch_step(const ConvergencePlanId& plan_id
     }
     return dispatch;
   }
+
+  // A dispatch refused below records nothing, so the plan stays as its digest
+  // describes it; otherwise the next save could not be loaded.
+  plan.currentness = recorded;
 
   if (authority.expected_plan_generation.has_value() &&
       !(authority.expected_plan_generation.value() == plan.generation)) {
@@ -984,11 +1141,29 @@ StepDispatch ConvergenceGovernor::dispatch_step(const ConvergencePlanId& plan_id
     return dispatch;
   }
 
+  const std::uint32_t parallel_bound =
+      std::min(plan.policy.max_parallel_steps, state.options.limits.max_parallel_steps);
+  const auto in_flight = std::count_if(
+      plan.steps.begin(), plan.steps.end(),
+      [](const TransitionStep& item) { return item.state == StepLifecycle::DISPATCHED; });
+  if (static_cast<std::uint64_t>(in_flight) >= parallel_bound) {
+    dispatch.outcome = Outcome::RESOURCE_LIMIT;
+    dispatch.conditions.add(make_condition(ConditionCode::PARALLELISM_LIMIT,
+                                           step->spec.key().render(),
+                                           static_cast<std::uint64_t>(in_flight), parallel_bound));
+    return dispatch;
+  }
+
   const std::optional<TransitionStepGeneration> next_generation = step->generation.next();
   if (!next_generation.has_value()) {
     dispatch.outcome = Outcome::GENERATION_EXHAUSTED;
     dispatch.conditions.add(
         make_condition(ConditionCode::GENERATION_EXHAUSTED, step->spec.key().render()));
+    return dispatch;
+  }
+  if (!advance_authority(state, plan)) {
+    dispatch.outcome = Outcome::GENERATION_EXHAUSTED;
+    dispatch.conditions.add(make_condition(ConditionCode::GENERATION_EXHAUSTED, "authority"));
     return dispatch;
   }
 
@@ -1006,11 +1181,6 @@ StepDispatch ConvergenceGovernor::dispatch_step(const ConvergencePlanId& plan_id
   plan.lifecycle = *dispatch_event;
   plan.owner_publisher = authority.publisher;
   plan.owner_boot = authority.worker_boot;
-  if (!advance_authority(state, plan)) {
-    dispatch.outcome = Outcome::GENERATION_EXHAUSTED;
-    dispatch.conditions.add(make_condition(ConditionCode::GENERATION_EXHAUSTED, "authority"));
-    return dispatch;
-  }
   (void)touch_plan(state, plan, ChangeReason::DISPATCH_STEP, ConditionCode::NONE, step->id);
   reindex_plan(state, plan);
   ++state.stats.steps_dispatched;
@@ -1022,7 +1192,10 @@ StepDispatch ConvergenceGovernor::dispatch_step(const ConvergencePlanId& plan_id
   dispatch.watermark = step->dispatch_watermark;
   dispatch.epoch = state.epoch;
   dispatch.spec = step->spec;
-  record_attempt(state, authority, payload, make_result(state, Outcome::STEP_DISPATCHED, plan));
+  PlanMutationResult granted = make_result(state, Outcome::STEP_DISPATCHED, plan);
+  granted.step = step->id;
+  granted.step_generation = step->generation;
+  record_attempt(state, authority, payload, granted);
   return dispatch;
 }
 
@@ -1032,7 +1205,10 @@ PlanMutationResult ConvergenceGovernor::complete_step(const CompletionEvidence& 
   const std::unique_lock<std::shared_mutex> lock(state.mutex);
   apply_epoch_locked(state);
 
-  if (!evidence.is_well_formed()) {
+  // The identity of the evidence is derived from its content: an identity that does
+  // not match would let one completion pass for the replay of another.
+  if (!evidence.is_well_formed() || evidence.outcome < BackendOutcome::APPLIED ||
+      evidence.outcome > BackendOutcome::STALE || !(evidence.id == derive_evidence_id(evidence))) {
     return rejection(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_PAYLOAD, "evidence");
   }
   const auto entry = state.plans.find(evidence.plan);
@@ -1045,7 +1221,11 @@ PlanMutationResult ConvergenceGovernor::complete_step(const CompletionEvidence& 
     return rejection(Outcome::UNAUTHORIZED, condition.code, condition.subject, condition.observed,
                      condition.expected);
   }
-  return apply_completion(state, entry->second, evidence, authority);
+  const Digest payload = request_digest(
+      "rc.attempt.complete.v1", entry->second.key,
+      evidence.id.to_text() + ':' + authority.attempt.to_text() + ':' +
+          std::string(to_string(evidence.outcome)));
+  return apply_completion(state, entry->second, evidence, authority, payload);
 }
 
 PlanMutationResult ConvergenceGovernor::fail_step(const ConvergencePlanId& plan_id,
@@ -1065,6 +1245,12 @@ PlanMutationResult ConvergenceGovernor::fail_step(const ConvergencePlanId& plan_
   if (!authorize(state, authority, Capability::COMPLETE_STEP, plan.key.route, plan.id, condition)) {
     return rejection(Outcome::UNAUTHORIZED, condition.code, condition.subject, condition.observed,
                      condition.expected);
+  }
+  // Only a failure or an ambiguity can be reported here: a success needs the
+  // evidence of complete_step.
+  if (is_backend_success(outcome) || outcome < BackendOutcome::APPLIED ||
+      outcome > BackendOutcome::STALE) {
+    return rejection(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_PAYLOAD, "outcome");
   }
   TransitionStep* step = plan.find_step(step_id);
   if (step == nullptr) {
@@ -1088,7 +1274,13 @@ PlanMutationResult ConvergenceGovernor::fail_step(const ConvergencePlanId& plan_
     evidence.detail.resize(256);
   }
   evidence.id = derive_evidence_id(evidence);
-  return apply_completion(state, plan, evidence, authority);
+  // The request is what the caller sent, not the dispatch it happens to meet: a
+  // late replay stays a replay after the step was dispatched again.
+  const Digest payload =
+      request_digest("rc.attempt.fail.v1", plan.key,
+                     plan_id.to_text() + ':' + step_id.to_text() + ':' +
+                         std::string(to_string(outcome)) + ':' + evidence.detail);
+  return apply_completion(state, plan, evidence, authority, payload);
 }
 
 PlanMutationResult ConvergenceGovernor::reconcile_step(const ConvergencePlanId& plan_id,
@@ -1109,12 +1301,36 @@ PlanMutationResult ConvergenceGovernor::reconcile_step(const ConvergencePlanId& 
     return rejection(Outcome::UNAUTHORIZED, condition.code, condition.subject, condition.observed,
                      condition.expected);
   }
+  if (detail.size() > 256) {
+    detail.resize(256);
+  }
+  const Digest payload =
+      request_digest("rc.attempt.reconcile.v1", plan.key,
+                     plan_id.to_text() + ':' + step_id.to_text() + (applied ? ":1:" : ":0:") +
+                         detail);
+  PlanMutationResult replay;
+  if (attempt_gate(state, authority, payload, replay)) {
+    return replay;
+  }
   TransitionStep* step = plan.find_step(step_id);
   if (step == nullptr) {
     return rejection(Outcome::UNKNOWN_STEP, ConditionCode::STEP_UNKNOWN, step_id.to_text());
   }
+  if (is_terminal_lifecycle(plan.lifecycle)) {
+    return rejection(Outcome::STALE_PLAN, ConditionCode::PLAN_TERMINAL, to_string(plan.lifecycle));
+  }
   if (step->state != StepLifecycle::RECONCILIATION_REQUIRED) {
     return rejection(Outcome::STALE_STEP, ConditionCode::STEP_STALE, step->spec.key().render());
+  }
+  if (authority.expected_step_generation.has_value() &&
+      !(*authority.expected_step_generation == step->generation)) {
+    return rejection(Outcome::STALE_STEP, ConditionCode::STEP_GENERATION_MISMATCH,
+                     step->spec.key().render(), step->generation.value(),
+                     authority.expected_step_generation->value());
+  }
+  PlanMutationResult moved;
+  if (expected_plan_moved(plan, authority, moved)) {
+    return moved;
   }
   if (!worker_live_locked(state, authority.publisher, authority.worker_boot)) {
     return rejection(Outcome::STALE_WORKER, ConditionCode::WORKER_FENCED,
@@ -1127,6 +1343,21 @@ PlanMutationResult ConvergenceGovernor::reconcile_step(const ConvergencePlanId& 
     return rejection(Outcome::INTERNAL_ERROR, ConditionCode::LIFECYCLE_DENIED,
                      to_string(step->state));
   }
+  // The decision is structured evidence like any other completion.  A step that was
+  // in flight when its coordinator died has no evidence of its own, and a completed
+  // step without evidence could not be read back from a store.
+  CompletionEvidence evidence;
+  evidence.plan = plan.id;
+  evidence.step = step->id;
+  evidence.step_generation = step->generation;
+  evidence.attempt = step->last_attempt;
+  evidence.epoch = state.epoch;
+  evidence.publisher = authority.publisher;
+  evidence.worker_boot = authority.worker_boot;
+  evidence.outcome = applied ? BackendOutcome::APPLIED : BackendOutcome::RETRYABLE_FAILURE;
+  evidence.dispatch_watermark = step->dispatch_watermark;
+  evidence.detail = detail;
+  step->last_evidence = derive_evidence_id(evidence);
   step->state = *next;
   step->last_change = ChangeReason::RECONCILE_STEP;
   step->last_condition = ConditionCode::NONE;
@@ -1134,20 +1365,37 @@ PlanMutationResult ConvergenceGovernor::reconcile_step(const ConvergencePlanId& 
   if (applied) {
     ++state.stats.steps_completed;
   }
-  plan.currentness.remove(CurrentnessCause::REVALIDATION_REQUIRED);
-  if (detail.size() > 256) {
-    detail.resize(256);
+  const bool unresolved =
+      std::any_of(plan.steps.begin(), plan.steps.end(), [](const TransitionStep& candidate) {
+        return candidate.state == StepLifecycle::RECONCILIATION_REQUIRED;
+      });
+  if (!unresolved && plan.lifecycle != PlanLifecycle::REVALIDATION_REQUIRED) {
+    plan.currentness.remove(CurrentnessCause::REVALIDATION_REQUIRED);
   }
   plan.owner_publisher = authority.publisher;
   plan.owner_boot = authority.worker_boot;
-  (void)touch_plan(state, plan, ChangeReason::RECONCILE_STEP, ConditionCode::NONE, step->id);
+  // The digest covers the steps that this one makes ready.
   refresh_ready_steps(state, plan);
+  (void)touch_plan(state, plan, ChangeReason::RECONCILE_STEP, ConditionCode::NONE, step->id);
   reindex_plan(state, plan);
+  if (plan.lifecycle == PlanLifecycle::READY || plan.lifecycle == PlanLifecycle::EXECUTING) {
+    // The plan was resumed before this step was decided, and the step may have been
+    // its last one.  Nothing completes against a state that moved in the meantime.
+    ConditionList conditions(state.options.limits.max_explanation_entries);
+    if (recompute_currentness(state, plan, conditions)) {
+      (void)touch_plan(state, plan, ChangeReason::RECONCILE_STEP, ConditionCode::NONE, step->id);
+      complete_if_finished(state, plan);
+    } else {
+      invalidate_plan(state, plan, CurrentnessCause::REVALIDATION_REQUIRED,
+                      ChangeReason::INVALIDATE);
+    }
+  }
 
   PlanMutationResult result =
       make_result(state, Outcome::STEP_RECONCILED, plan, ConditionCode::NONE, detail);
   result.step = step->id;
   result.step_generation = step->generation;
+  record_attempt(state, authority, payload, result);
   return result;
 }
 

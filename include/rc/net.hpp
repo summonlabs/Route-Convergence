@@ -24,6 +24,9 @@ enum class ReceiveStatus : std::uint32_t {
 
 [[nodiscard]] std::string_view to_string(ReceiveStatus status) noexcept;
 
+// A budget or deadline of this value never expires.
+inline constexpr std::uint32_t kUnlimitedMs = 0xFFFFFFFFu;
+
 class TcpConnection {
  public:
   TcpConnection();
@@ -37,7 +40,18 @@ class TcpConnection {
   [[nodiscard]] bool send_all(std::span<const std::uint8_t> bytes, std::string& error);
   [[nodiscard]] ReceiveStatus receive_exactly(std::span<std::uint8_t> out,
                                               std::uint32_t deadline_ms, std::string& error);
-  // Cancels a blocking read from another thread and releases the socket.
+  // Waits until the peer has sent something or the connection has ended; nothing is
+  // consumed.  Both are OK: the next receive tells them apart.
+  [[nodiscard]] ReceiveStatus wait_for_data(std::uint32_t deadline_ms, std::string& error);
+  // Bounds every later send: a peer that never reads cannot block the sender for
+  // ever.
+  void set_send_budget(std::uint32_t budget_ms);
+  // Ends the sending direction and takes in what the peer still sends until it
+  // closes, for at most `budget_ms`.  Closing with unread bytes would reset the
+  // connection, and the peer would lose the last answer.
+  void finish(std::uint32_t budget_ms);
+  // Cancels a blocking read or send from another thread.  The socket itself is
+  // released by close(), which waits until no other thread uses it any more.
   void shutdown();
   void close();
   [[nodiscard]] std::uint16_t local_port() const;
@@ -70,7 +84,8 @@ class TcpListener {
   // observe a stop request without closing a socket another thread is using;
   // the default is effectively unbounded.
   [[nodiscard]] std::optional<TcpConnection> accept(std::string& error,
-                                                    std::uint32_t deadline_ms = 0xFFFFFFFFu);
+                                                    std::uint32_t deadline_ms = kUnlimitedMs);
+  // Also ends an accept that another thread is waiting in.
   void close();
 
  private:
@@ -84,6 +99,7 @@ class TcpListener {
 // Framed transport helpers.  read_frame reads exactly one frame using the
 // declared frame length, rejects an over-long or malformed header before
 // allocating anything, and fails with PEER_TIMEOUT when the peer stops mid-frame.
+// deadline_ms bounds the whole frame, header and payload together.
 [[nodiscard]] WireDefect read_frame(TcpConnection& connection, const ConvergenceLimits& limits,
                                     std::uint32_t deadline_ms, Envelope& out, std::string& error);
 [[nodiscard]] bool write_frame(TcpConnection& connection, const Envelope& envelope,

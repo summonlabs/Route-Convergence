@@ -1,10 +1,15 @@
 #include "rc/process.hpp"
 
+#include <array>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #error "Route Convergence 1.0.0 implements local process supervision on Windows only."
@@ -13,15 +18,21 @@
 namespace rc {
 namespace {
 
+// A backslash is literal unless backslashes stand directly before a quotation mark:
+// those are doubled, so that a path ending in one does not swallow the closing mark.
 [[nodiscard]] std::string quote_argument(const std::string& argument) {
   std::string out = "\"";
+  std::size_t backslashes = 0;
   for (const char character : argument) {
-    if (character == '"') {
-      out += "\\\"";
-    } else {
-      out += character;
+    if (character == '\\') {
+      ++backslashes;
+      continue;
     }
+    out.append(character == '"' ? (backslashes * 2) + 1 : backslashes, '\\');
+    backslashes = 0;
+    out += character;
   }
+  out.append(backslashes * 2, '\\');
   out += '"';
   return out;
 }
@@ -99,12 +110,32 @@ std::optional<LocalProcess> LocalProcess::spawn(const Options& options, std::str
     command_line += quote_argument(argument);
   }
 
-  STARTUPINFOA startup{};
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
-  startup.hStdOutput = write_pipe;
-  startup.hStdError = write_pipe;
-  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  // The child gets the standard input of this process, if there is one.
+  HANDLE input = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_INPUT_HANDLE), GetCurrentProcess(),
+                       &input, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+    input = nullptr;
+  }
+
+  STARTUPINFOEXA startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdOutput = write_pipe;
+  startup.StartupInfo.hStdError = write_pipe;
+  startup.StartupInfo.hStdInput = input;
+
+  // It inherits its own streams and nothing else.  The pipe of another child or a
+  // socket of this process would otherwise stay open for as long as this child lives,
+  // and its reader would never see the end.
+  std::array<HANDLE, 2> inherited{write_pipe, input};
+  const std::size_t inherited_bytes = (input == nullptr ? 1 : 2) * sizeof(HANDLE);
+  SIZE_T attribute_bytes = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
+  std::vector<unsigned char> attribute_memory(attribute_bytes);
+  startup.lpAttributeList =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_memory.data());
+  const bool listed =
+      InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attribute_bytes) != FALSE;
 
   std::vector<char> mutable_command(command_line.begin(), command_line.end());
   mutable_command.push_back('\0');
@@ -112,13 +143,22 @@ std::optional<LocalProcess> LocalProcess::spawn(const Options& options, std::str
   // The process handles are written straight into the object that owns them, so
   // there is no path on which a created handle is not owned by a destructor.
   auto impl = std::make_unique<LocalProcess::Impl>();
-  const BOOL created =
+  const bool created =
+      listed &&
+      UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                inherited.data(), inherited_bytes, nullptr, nullptr) != FALSE &&
       CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, TRUE,
-                     CREATE_NO_WINDOW, nullptr,
+                     CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
                      options.working_directory.empty() ? nullptr
                                                        : options.working_directory.c_str(),
-                     &startup, &impl->process);
+                     &startup.StartupInfo, &impl->process) != FALSE;
+  if (listed) {
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+  }
   CloseHandle(write_pipe);
+  if (input != nullptr) {
+    CloseHandle(input);
+  }
   impl->read_pipe = read_pipe;
   if (!created) {
     error = "child process could not be created";
@@ -193,12 +233,28 @@ std::string LocalProcess::read_until_exit() {
 }
 
 int LocalProcess::wait_for_exit() {
-  if (!valid()) {
+  if (impl_ == nullptr || impl_->process.hProcess == nullptr) {
     return -1;
   }
   const std::lock_guard<std::mutex> lock(impl_->wait_mutex);
   if (!impl_->exited) {
-    WaitForSingleObject(impl_->process.hProcess, INFINITE);
+    // The output is taken in while waiting, for a later read: a child that has filled
+    // the pipe would never come to its end.
+    while (WaitForSingleObject(impl_->process.hProcess, 10) == WAIT_TIMEOUT) {
+      const std::unique_lock<std::mutex> reading(impl_->mutex, std::try_to_lock);
+      DWORD available = 0;
+      while (reading.owns_lock() &&
+             PeekNamedPipe(impl_->read_pipe, nullptr, 0, nullptr, &available, nullptr) &&
+             available > 0) {
+        std::array<char, 4096> chunk{};
+        DWORD read = 0;
+        if (!ReadFile(impl_->read_pipe, chunk.data(), static_cast<DWORD>(chunk.size()), &read,
+                      nullptr)) {
+          break;
+        }
+        impl_->buffer.append(chunk.data(), read);
+      }
+    }
     DWORD code = 0;
     GetExitCodeProcess(impl_->process.hProcess, &code);
     impl_->exit_code = static_cast<int>(code);

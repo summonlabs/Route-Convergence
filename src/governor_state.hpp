@@ -88,7 +88,7 @@ struct GovernorState {
 
 // Recomputes plan currentness against the upstream observations.  Returns true
 // when the plan still holds live convergence authority.
-[[nodiscard]] bool recompute_currentness(GovernorState& state, ConvergencePlan& plan,
+[[nodiscard]] bool recompute_currentness(const GovernorState& state, ConvergencePlan& plan,
                                          ConditionList& conditions);
 
 // Marks a plan as needing revalidation because an authority-ending cause is
@@ -187,6 +187,19 @@ void apply_epoch(GovernorState& state, CoordinatorEpoch next, ChangeReason reaso
 // transition is not legal in the plan's current lifecycle.
 void supersede_entry(GovernorState& state, const ConvergencePlanId& id, ChangeReason reason,
                      const ConvergencePlanId& successor);
+
+// Completes a READY or EXECUTING plan whose mandatory steps are all satisfied and
+// that has no open step.  The caller has just checked that the plan is current.
+void complete_if_finished(GovernorState& state, ConvergencePlan& plan);
+
+// True when invalidating the plan again would change nothing: its currentness is
+// what it was `before`, its lifecycle already reflects it and nothing is in flight.
+[[nodiscard]] bool already_invalidated(const ConvergencePlan& plan, const Currentness& before);
+
+// True, with the refusal filled, when the caller expected another plan generation.
+[[nodiscard]] bool expected_plan_moved(const ConvergencePlan& plan,
+                                       const AuthorityContext& authority,
+                                       PlanMutationResult& refused);
 
 }  // namespace rc
 

@@ -23,7 +23,20 @@ rc_add_test(rc_test_property test_property.cpp)
 rc_add_test(rc_test_adversarial test_adversarial.cpp)
 rc_add_test(rc_test_scale test_scale.cpp)
 
+rc_add_test(rc_test_contract_governor test_contract_governor.cpp)
+rc_add_test(rc_test_contract_plan test_contract_plan.cpp)
+
 if(RC_BUILD_APPS)
+  foreach(part storage network)
+    rc_add_test(rc_test_contract_${part} test_contract_${part}.cpp)
+    target_link_libraries(rc_test_contract_${part} PRIVATE rc_app_support)
+    target_compile_definitions(rc_test_contract_${part} PRIVATE
+      RC_COORDINATOR_EXECUTABLE="$<TARGET_FILE:rc_coordinator>"
+      RC_WORKER_EXECUTABLE="$<TARGET_FILE:rc_worker>"
+      RC_CLI_EXECUTABLE="$<TARGET_FILE:rc_cli>")
+    add_dependencies(rc_test_contract_${part} rc_coordinator rc_worker rc_cli)
+  endforeach()
+
   add_executable(rc_test_distributed ${RC_TEST_SUPPORT} test_distributed.cpp)
   target_link_libraries(rc_test_distributed PRIVATE route_convergence)
   target_include_directories(rc_test_distributed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
